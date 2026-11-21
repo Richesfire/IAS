@@ -16,6 +16,7 @@ extends CharacterBody3D
 @export var speed_up_time: float = 3.0    # 从静止到最高速的时间（平滑）
 
 @export_group("转向")
+@export var turn_pivot_side_offset: float = 1.0
 @export var turn_speed: float = 2.2       # 弧度/秒（低速）
 @export var turn_speed_fast: float = 1.1  # 弧度/秒（高速时转向变钝）
 
@@ -195,7 +196,12 @@ func _update_turn(turn: float, delta: float) -> void:
 	if absf(turn) < 0.01:
 		return
 	var t: float = turn_speed if absf(speed) < canter_speed else turn_speed_fast
+	var side: float = 1.0 if turn > 0.0 else -1.0
+	var pivot_local := Vector3(side * turn_pivot_side_offset, 0.0, 0.0)
+	var pivot_before: Vector3 = global_transform * pivot_local
 	rotate_y(-turn * t * delta)
+	var pivot_after: Vector3 = global_transform * pivot_local
+	global_position += pivot_before - pivot_after
 
 func _update_gait(turn: float = 0.0) -> void:
 	var gait: String

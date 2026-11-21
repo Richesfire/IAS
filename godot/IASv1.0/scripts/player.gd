@@ -57,6 +57,7 @@ const CAM_PITCH_MAX: float = 0.8     # 镜头俯仰上限（抬头）—— 攻�
 # ---------- 战斗参数 ----------
 @export var max_health: float = 100.0
 @export var attack_cooldown: float = 0.1
+@export var combo_transition: AnimationNodeStateMachineTransition = null
 
 # ---------- 运行时状态 ----------
 var health: float
@@ -65,6 +66,11 @@ var _weapon_contact: bool = false
 var _weapon_damage: float = 25.0
 var _hit_stun: float = 0.0
 var _last_blocked_enemy_serial: int = -1
+var _weapon_socket: Node3D = null
+var _weapon_socket_base: Vector3 = Vector3.ZERO
+var _block_recoil_tween: Tween = null
+var _cam_shake_time: float = 0.0
+var _cam_shake_amp: float = 0.0
 var can_attack: bool = true
 var attack_gen: int = 0   # 挥砍代次：格挡打断挥砍时 +1，令旧挥砍协程彻底退出（只看 is_blocking 会漏掉「格挡已松开」的时机）
 var is_charging: bool = false
@@ -102,15 +108,15 @@ const ATTACK_DIR_NAMES = {
 }
 
 # 骑乘左右劈：攻击状态机里的状态名 → 骑乘专用动画名（地面动作用 "s_" + 状态名）
-const RIDE_ATTACK_SWAP := {
-	"attack_left_raise": &"s_attack_left_ride_raise",
-	"attack_left_swing": &"s_attack_left_ride_swing",
-	"attack_left_recover": &"s_attack_left_ride_recover",
-	"attack_right_raise": &"s_attack_right_ride_raise",
-	"attack_right_swing": &"s_attack_right_ride_swing",
-	"attack_right_recover": &"s_attack_right_ride_recover",
-}
-var _attack_anim_nodes: Dictionary = {}   # 状态名 → AnimationNodeAnimation（运行时切换地面/骑乘动画）
+const RIDE_ATTACK_SWAP := {}
+var _attack_anim_nodes: Dictionary = {}
+var _attack_sm_node: AnimationNodeStateMachine = null
+var _release_pending: bool = false
+var _charging_combo: bool = false
+var _charging_combo_from: String = ""
+var _charge_start_msec: int = 0
+var _combo_recover_transitions: Array[AnimationNodeStateMachineTransition] = []
+var _combo_raise_transitions: Array[AnimationNodeStateMachineTransition] = []   # 状态名 → AnimationNodeAnimation（运行时切换地面/骑乘动画）
 # 右挥击的转身时机（按动画帧）：
 # 挥刀 22 帧 → 第 14 帧开始下身朝左；收刀 8 帧 → 第 5 帧恢复
 const LATERAL_SWING_TURN_T := 14.0 / 22.0
@@ -190,6 +196,10 @@ func _ready():
 		_weapon_damage = weapon_area.damage
 		weapon_area.area_entered.connect(_on_block_area_entered)
 		weapon_area.area_exited.connect(_on_block_area_exited)
+		weapon_area.swept_weapon.connect(_on_weapon_swept)
+	_weapon_socket = get_node_or_null("CharacterRig/character/ren/Skeleton3D/WeaponSocket") as Node3D
+	if _weapon_socket:
+		_weapon_socket_base = _weapon_socket.position
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 
 	if animation_tree:
@@ -202,6 +212,22 @@ func _ready():
 			# 运行时给 move 状态机加上马/下马状态，并生成倒放的 mount_rev（不改 .tscn）
 			_ensure_mount_states(tree.get_node("move_state"))
 			if tree.has_node("attack_state"):
+				_attack_sm_node = tree.get_node("attack_state") as AnimationNodeStateMachine
+				if combo_transition:
+					combo_transition.advance_mode = 0
+				for from_dir in ["left", "right", "up", "thrust"]:
+					for to_dir in ["left", "right", "up", "thrust"]:
+						var from_state := StringName("attack_" + from_dir + "_recover")
+						var to_state := StringName("attack_" + to_dir + "_raise")
+						if _attack_sm_node.has_transition(from_state, to_state):
+							_attack_sm_node.remove_transition(from_state, to_state)
+						var tr := AnimationNodeStateMachineTransition.new()
+						tr.xfade_time = 0.3
+						tr.priority = 10
+						tr.advance_mode = 0
+						_attack_sm_node.add_transition(from_state, to_state, tr)
+						_combo_recover_transitions.append(tr)
+				_setup_combo_raises()
 				_setup_ride_attack_anims(tree.get_node("attack_state"))
 		print("[player] body_blend 节点 = ", blend_node)
 	_setup_spring_bones()
@@ -341,6 +367,7 @@ func _input(event: InputEvent):
 				is_block_recovering = false
 				attack_buffered = false
 				can_attack = true
+				_set_combo_transition_time(current_attack)
 				_begin_charge()
 			# 挥砍中按左键 → 缓冲下一刀
 			elif is_attacking:
@@ -420,7 +447,6 @@ func _mount(h: Node3D, side: int = 0):
 	global_rotation = Vector3(0.0, start_seat.basis.get_euler().y, 0.0)
 	riding = true                       # 上马动画期间即可控制马
 	is_mounting = true
-	_set_ride_attack_anims(true)        # 左右劈切到骑乘专用动画
 	_lateral_attack_phase = 0
 	_moving_right = false
 	_moving_left = false
@@ -486,7 +512,6 @@ func _dismount():
 	velocity = Vector3.ZERO
 	mount_horse = null
 	riding = false
-	_set_ride_attack_anims(false)       # 下马恢复地面左右劈
 	_lateral_attack_phase = 0
 	_moving_right = false
 	_moving_left = false
@@ -580,7 +605,7 @@ func _apply_ride_twist(delta: float) -> void:
 	var aiming: bool = is_charging or is_attacking or is_blocking or is_recovering
 	var turn: float = 0.0 if aiming else Input.get_axis("move_left", "move_right")
 	_ride_twist = move_toward(_ride_twist, turn, ride_twist_speed * delta)
-	for pair in [["Spine", 0.15], ["Chest", 0.2]]:
+	for pair in [["Spine", deg_to_rad(2.0)], ["Chest", deg_to_rad(2.5)]]:
 		var idx: int = skeleton.find_bone(pair[0])
 		if idx < 0:
 			continue
@@ -590,6 +615,39 @@ func _apply_ride_twist(delta: float) -> void:
 		var cur: Transform3D = skeleton.get_bone_global_pose(idx)
 		var q: Quaternion = Quaternion(Vector3.UP, -float(pair[1]) * _ride_twist)
 		skeleton.set_bone_global_pose_override(idx, Transform3D(Basis(q) * cur.basis, cur.origin), 1.0, true)
+
+func _add_combo_transition(from_state: StringName, to_state: StringName, fade: float) -> void:
+	if _attack_sm_node.has_transition(from_state, to_state):
+		return
+	var tr := AnimationNodeStateMachineTransition.new()
+	tr.xfade_time = fade
+	if combo_transition and combo_transition.xfade_curve:
+		tr.xfade_curve = combo_transition.xfade_curve
+	tr.priority = 20
+	tr.advance_mode = 0
+	_attack_sm_node.add_transition(from_state, to_state, tr)
+	_combo_raise_transitions.append(tr)
+
+func _setup_combo_raises() -> void:
+	var dirs: Array[String] = ["left", "right", "up", "thrust"]
+	var fade: float = 0.15
+	var idx: int = 0
+	for from_dir in dirs:
+		for to_dir in dirs:
+			var combo_state: StringName = StringName("attack_combo_raise_" + from_dir + "_to_" + to_dir)
+			var node := AnimationNodeAnimation.new()
+			node.animation = StringName("s_attack_combo_raise_" + from_dir + "_to_" + to_dir)
+			_attack_sm_node.add_node(combo_state, node, Vector2(900, 1120 + idx * 70))
+			_add_combo_transition(StringName("attack_" + from_dir + "_swing"), combo_state, fade)
+			_add_combo_transition(StringName("attack_" + from_dir + "_recover"), combo_state, fade)
+			_add_combo_transition(combo_state, StringName("attack_" + to_dir + "_swing"), 0.15)
+			_add_combo_transition(combo_state, StringName("attack_" + to_dir + "_raise"), 0.15)
+			for block_dir in ["up", "down", "left", "right"]:
+				_add_combo_transition(combo_state, StringName("block_" + block_dir), 0.15)
+			_add_combo_transition(combo_state, &"hit_weapon", 0.15)
+			_add_combo_transition(combo_state, &"death", 0.15)
+			_add_combo_transition(combo_state, &"idle_weapon", 0.15)
+			idx += 1
 
 func _setup_ride_attack_anims(sm) -> void:
 	_attack_anim_nodes.clear()
@@ -924,6 +982,14 @@ func _update_camera(delta: float):
 	cam_lock = is_holding_cam
 	var target_fov: float = 25.0 if Input.is_key_pressed(KEY_SHIFT) else default_fov
 	camera_3d.fov = lerpf(camera_3d.fov, target_fov, 10.0 * delta)
+	if _cam_shake_time > 0.0:
+		_cam_shake_time = maxf(_cam_shake_time - delta, 0.0)
+		var amp: float = _cam_shake_amp * (_cam_shake_time / 0.12)
+		camera_3d.h_offset = randf_range(-amp, amp)
+		camera_3d.v_offset = randf_range(-amp, amp)
+	else:
+		camera_3d.h_offset = 0.0
+		camera_3d.v_offset = 0.0
 
 func _update_camera_follow():
 	var base: Vector3 = _ride_anchor.origin if riding else global_position
@@ -1110,23 +1176,53 @@ func _ride_aim_limits(dir: String, side: int, front_min_scale: float = 1.0) -> V
 # ============================================================
 # 战斗逻辑
 # ============================================================
-func _begin_charge():
+func _set_combo_transition_time(_attack_name: String) -> void:
+	var blend_time: float = 0.15
+	if combo_transition:
+		combo_transition.xfade_time = blend_time
+		combo_transition.advance_mode = 0
+	for tr in _combo_recover_transitions:
+		tr.xfade_time = blend_time
+
+func _begin_charge(forced_name: String = "", combo: bool = false):
 	if is_attacking:
 		return
+	var from_attack: String = current_attack
 	is_charging = true
+	_charging_combo = combo and from_attack != ""
+	_charging_combo_from = from_attack if _charging_combo else ""
+	_charge_start_msec = Time.get_ticks_msec()
+	_release_pending = false
 	_lateral_attack_phase = 0
-	can_attack = true                   # 举剑了就能挥：清掉上一次的冷却/锁定（否则松手会卡在举剑）
+	can_attack = true                   # 举剑就能挥：清掉上一次的冷却/锁定（否则松手会卡在举剑）
 	attack_started_moving = is_moving   # 记下起手时是否在移动（决定下半身是否用攻击动画）
 	# 攻击方向：鼠标动过（平滑位移长度 > 2px）才更新方向；没动就保持上一次（初始默认「下」/前刺）
-	if mouse_move_delta.length() > 2.0:
-		attack_dir = _judge_mouse_dir(mouse_move_delta)
-	current_attack = ATTACK_DIR_NAMES[attack_dir]
+	if forced_name != "":
+		current_attack = forced_name
+		match forced_name:
+			"left":
+				attack_dir = AttackDir.LEFT
+			"right":
+				attack_dir = AttackDir.RIGHT
+			"up":
+				attack_dir = AttackDir.UP
+			"thrust":
+				attack_dir = AttackDir.THRUST
+	else:
+		if mouse_move_delta.length() > 2.0:
+			attack_dir = _judge_mouse_dir(mouse_move_delta)
+		current_attack = ATTACK_DIR_NAMES[attack_dir]
 	# 举剑俯仰过渡：与举剑动画时长同步
+	var raise_clip: String = (
+		"attack_combo_raise_%s_to_%s" % [from_attack, current_attack]
+		if _charging_combo
+		else "attack_" + current_attack + "_raise"
+	)
 	raise_pitch_from = aim_pitch
-	raise_pitch_dur = maxf(_get_anim_length("attack_" + current_attack + "_raise", 0.3), 0.001)
+	raise_pitch_dur = maxf(_get_anim_length(raise_clip, 0.3), 0.001)
 	raise_pitch_t = 0.0
 	if attack_sm:
-		var target := StringName("attack_" + current_attack + "_raise")
+		var target := StringName(raise_clip)
 		# 连击（从挥砍来）或从格挡起手 → 走交叉淡化；从待机起手 → 瞬切（淡入交给上身混合权重）
 		var cur: String = String(attack_sm.get_current_node())
 		if cur.begins_with("attack_") or cur.begins_with("block_"):
@@ -1135,7 +1231,27 @@ func _begin_charge():
 			attack_sm.start(target)
 
 func _release_attack():
+	if not is_charging or _release_pending or is_blocking or health <= 0.0:
+		return
+	if _charging_combo:
+		_release_pending = true
+		var combo_clip: String = "attack_combo_raise_%s_to_%s" % [_charging_combo_from, current_attack]
+		var combo_len: float = _get_anim_length(combo_clip, 0.5)
+		var elapsed: float = float(Time.get_ticks_msec() - _charge_start_msec) / 1000.0
+		var wait: float = maxf(combo_len - elapsed, 0.0)
+		if wait > 0.0:
+			await get_tree().create_timer(wait).timeout
+		if not is_charging or is_blocking or health <= 0.0:
+			_release_pending = false
+			return
+		is_charging = false
+		_release_pending = false
+		_charging_combo = false
+		_do_attack_by_name(current_attack)
+		return
 	is_charging = false
+	_charging_combo = false
+	_release_pending = false
 	_do_attack_by_name(current_attack)
 
 # 把鼠标位移判成 4 个攻击方向（以对角线 45° 为分界）：
@@ -1181,8 +1297,9 @@ func _do_attack_by_name(attack_name: String):
 	if attack_buffered:
 		attack_buffered = false
 		can_attack = true
-		if lmb_held and not is_blocking:
-			_begin_charge()
+		if not is_blocking and lmb_held:
+			_set_combo_transition_time(current_attack)
+			_begin_charge("", true)
 			return
 	# 收招 → 待机（收招期间 is_recovering=true，让上身权重保持 1，收招动作才显示）
 	if attack_sm and not is_blocking:
@@ -1242,21 +1359,63 @@ func _on_block_area_entered(area: Area3D) -> void:
 		return
 	_last_blocked_enemy_serial = serial
 	_weapon_contact = true
-	var block_len: float = _get_anim_length("block_success_" + block_dir, 0.4)
 	if enemy.has_method("on_weapon_clash"):
-		enemy.on_weapon_clash(block_len)
-	_play_block_success(block_dir)
+		enemy.on_weapon_clash(block_dir)
+
+func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _hit_normal: Vector3) -> void:
+	if not is_attacking and not is_blocking:
+		return
+	var enemy: Node = _find_group_ancestor(area, &"enemy")
+	if enemy == null:
+		return
+	if is_attacking:
+		if enemy.has_method("try_block_incoming"):
+			var dir: String = String(enemy.try_block_incoming(current_attack, attack_gen))
+			if dir != "":
+				on_weapon_clash(dir)
+	elif is_blocking and bool(enemy.get("is_attacking")):
+		var incoming: String = String(enemy.get("_attack_dir"))
+		var serial: int = int(enemy.get("_attack_serial"))
+		var dir: String = try_block_incoming(incoming, serial)
+		if dir != "":
+			_apply_block_feedback(_hit_point, _hit_normal, _impact_speed)
+			if enemy.has_method("on_weapon_clash"):
+				enemy.on_weapon_clash(dir)
+
+func _apply_block_feedback(_hit_point: Vector3, hit_normal: Vector3, impact_speed: float) -> void:
+	if _weapon_socket:
+		var world_dir: Vector3 = -hit_normal
+		if world_dir.length_squared() < 0.0001:
+			world_dir = global_transform.basis.z
+		var local_dir: Vector3 = _weapon_socket.global_transform.basis.inverse() * world_dir.normalized()
+		var amount: float = clampf(impact_speed * 0.012, 0.04, 0.16)
+		if _block_recoil_tween:
+			_block_recoil_tween.kill()
+		_block_recoil_tween = create_tween()
+		_block_recoil_tween.tween_property(_weapon_socket, "position", _weapon_socket_base + local_dir * amount, 0.045)
+		_block_recoil_tween.tween_interval(0.035)
+		_block_recoil_tween.tween_property(_weapon_socket, "position", _weapon_socket_base, 0.11)
+	_cam_shake_time = 0.12
+	_cam_shake_amp = clampf(impact_speed * 0.0025, 0.015, 0.07)
+
+func try_block_incoming(attack_dir: String, serial: int) -> String:
+	if not is_blocking:
+		return ""
+	if serial == _last_blocked_enemy_serial:
+		return ""
+	if not _block_direction_matches(attack_dir):
+		return ""
+	_last_blocked_enemy_serial = serial
+	return block_dir
 
 func _on_block_area_exited(area: Area3D) -> void:
 	if _find_group_ancestor(area, &"enemy") != null:
 		_weapon_contact = false
 
-func _play_block_success(dir: String) -> void:
-	if attack_sm and dir != "":
-		attack_sm.start(StringName("block_success_" + dir))
-
 func _set_blocking(active: bool):
 	is_blocking = active
+	_release_pending = false
+	_charging_combo = false
 	if active:
 		# 格挡优先：重置全部攻击状态（蓄力/挥砍/收剑/缓冲），并让挂起的收剑协程提前退出，
 		# 避免残留的攻击动画在格挡之后乱播。
@@ -1328,27 +1487,10 @@ func _set_blocking(active: bool):
 		last_anim_state = ""
 
 func is_in_block_window() -> bool:
-	if attack_sm == null or animation_tree == null:
-		return false
-	var state_name: String = String(attack_sm.get_current_node())
-	if not state_name.ends_with("_swing"):
-		return false
-	var ap: AnimationPlayer = animation_tree.get_node_or_null(animation_tree.anim_player) as AnimationPlayer
-	if ap == null:
-		return false
-	var anim_name: String = "s_" + state_name
-	if _attack_anim_nodes.has(state_name):
-		var node: AnimationNodeAnimation = _attack_anim_nodes[state_name]
-		if node and node.animation != &"":
-			anim_name = String(node.animation)
-	var anim: Animation = ap.get_animation(anim_name)
-	if anim == null:
-		return false
-	var step: float = anim.step if anim.step > 0.0 else 1.0 / 30.0
-	return attack_sm.get_current_play_position() <= 13.0 * step + 0.0001
+	return is_attacking and weapon_hitbox != null and not weapon_hitbox.disabled
 
-func on_weapon_clash(duration: float = 0.16):
-	# 挥剑撞到对方格挡武器：停在第14帧，退回第13帧停5帧
+func on_weapon_clash(_block_dir: String = ""):
+	# 挥击前14帧被格挡：当前碰撞帧回退一帧，再回正继续
 	if _clash_freeze_t > 0.0 or not is_attacking:
 		return
 	if _blocked_attack_gen == attack_gen:
@@ -1358,8 +1500,6 @@ func on_weapon_clash(duration: float = 0.16):
 	if attack_sm == null or animation_tree == null:
 		return
 	var state_name: String = String(attack_sm.get_current_node())
-	if not state_name.ends_with("_swing"):
-		return
 	var ap: AnimationPlayer = animation_tree.get_node_or_null(animation_tree.anim_player) as AnimationPlayer
 	if ap == null:
 		return
@@ -1372,15 +1512,20 @@ func on_weapon_clash(duration: float = 0.16):
 	if anim == null:
 		return
 	var step: float = anim.step if anim.step > 0.0 else 1.0 / 30.0
-	var f14: float = minf(13.0 * step, anim.length)
 	_blocked_attack_gen = attack_gen
-	_clash_freeze_t = duration
-	animation_tree.active = false
-	ap.play(anim_name, 0.0)
-	ap.seek(f14, true)
-	await get_tree().create_timer(duration).timeout
+	_clash_freeze_t = step * 2.0
+	var old_callback: int = animation_tree.process_callback
+	animation_tree.process_callback = 2
+	animation_tree.advance(-step)
+	await get_tree().create_timer(maxf(step, 0.03)).timeout
+	animation_tree.process_callback = old_callback
 	_clash_freeze_t = 0.0
-	animation_tree.active = true
+	weapon_hitbox.disabled = true
+	attack_gen += 1
+	is_attacking = false
+	is_recovering = false
+	attack_sm.travel(&"idle_weapon")
+	can_attack = true
 
 func _build_health_bar() -> void:
 	var hud := CanvasLayer.new()
@@ -1409,12 +1554,21 @@ func _update_health_bar() -> void:
 func _block_direction_matches(attack_dir: String) -> bool:
 	if block_dir == "" or attack_dir == "":
 		return false
-	if block_dir == "down":
-		return attack_dir == "thrust" or attack_dir == "down"
-	return block_dir == attack_dir
+	match attack_dir:
+		"left":
+			return block_dir == "right"
+		"right":
+			return block_dir == "left"
+		"up":
+			return block_dir == "up"
+		"thrust", "down":
+			return block_dir == "down"
+	return false
 
 func take_damage(amount: float, _attack_dir: String = ""):
 	var enemy := get_tree().get_first_node_in_group("enemy")
+	if enemy and int(enemy.get("_attack_serial")) == _last_blocked_enemy_serial:
+		return
 	var block_window_ok: bool = true
 	if enemy and enemy.has_method("is_in_block_window"):
 		block_window_ok = bool(enemy.is_in_block_window())
@@ -1426,18 +1580,18 @@ func take_damage(amount: float, _attack_dir: String = ""):
 				return
 			_last_blocked_enemy_serial = serial
 		if not _weapon_contact:
-			var block_len: float = _get_anim_length("block_success_" + block_dir, 0.4)
 			if enemy and enemy.has_method("on_weapon_clash"):
-				enemy.on_weapon_clash(block_len)
-			_play_block_success(block_dir)
+				enemy.on_weapon_clash(block_dir)
 		return
 	if animation_tree and not animation_tree.active:
 		animation_tree.active = true
+	_release_pending = false
 	health -= amount
 	_update_health_bar()
 	# 受击时强制中断举剑/挥剑/格挡，播放受击动画（不再卡在攻击状态）
 	attack_gen += 1
 	is_charging = false
+	_charging_combo = false
 	is_attacking = false
 	is_recovering = false
 	is_block_recovering = false
@@ -1456,6 +1610,9 @@ func take_damage(amount: float, _attack_dir: String = ""):
 
 func _die():
 	_update_health_bar()
+	is_charging = false
+	_charging_combo = false
+	_release_pending = false
 	if animation_tree and not animation_tree.active:
 		animation_tree.active = true
 	if attack_sm:

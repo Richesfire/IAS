@@ -1,4 +1,4 @@
-[gd_scene format=3 uid="uid://chyb8hydql058"]
+[gd_scene format=3 uid="uid://dt25a2t1plqv6"]
 
 [ext_resource type="PackedScene" uid="uid://c8a6l7k3415d3" path="res://scenes/player.tscn" id="1"]
 [ext_resource type="PackedScene" uid="uid://ceqe83eqshuly" path="res://scenes/enemy.tscn" id="2"]
@@ -86,17 +86,63 @@ cam_ride_hold_marker_right = NodePath("../CameraPivot/RideCamHoldRight")
 max_health = 1000.0
 mount_prompt = NodePath("../UI/MountPrompt")
 
-[node name="Enemy" parent="." unique_id=135916710 instance=ExtResource("2")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.9246514, 0, -5.8941994)
+[node name="AttackLeft" parent="." unique_id=135916710 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3, 0, 0)
+attack_cooldown = 0.5
+test_force_aggro = true
+test_no_block = true
+test_force_attack_dir = "left"
+test_stationary = true
 
-[node name="Enemy2" parent="." unique_id=306589666 instance=ExtResource("2")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.668207, 0, -4.915387)
+[node name="AttackRight" parent="." unique_id=135916711 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 0, 0)
+attack_cooldown = 0.5
+test_force_aggro = true
+test_no_block = true
+test_force_attack_dir = "right"
+test_stationary = true
 
-[node name="Enemy3" parent="." unique_id=2015539407 instance=ExtResource("2")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -8.601782, 9.536743e-07, -4.8602247)
+[node name="AttackUp" parent="." unique_id=135916712 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -3)
+attack_cooldown = 0.5
+test_force_aggro = true
+test_no_block = true
+test_force_attack_dir = "up"
+test_stationary = true
+
+[node name="AttackThrust" parent="." unique_id=135916713 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3)
+attack_cooldown = 0.5
+test_force_aggro = true
+test_no_block = true
+test_force_attack_dir = "thrust"
+test_stationary = true
+
+[node name="BlockLeft" parent="." unique_id=135916714 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.2, 0, -2.2)
+test_block_only = true
+test_block_dir = "left"
+test_stationary = true
+
+[node name="BlockRight" parent="." unique_id=135916715 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.2, 0, -2.2)
+test_block_only = true
+test_block_dir = "right"
+test_stationary = true
+
+[node name="BlockUp" parent="." unique_id=135916716 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.2, 0, 2.2)
+test_block_only = true
+test_stationary = true
+
+[node name="BlockDown" parent="." unique_id=135916717 instance=ExtResource("2")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.2, 0, 2.2)
+test_block_only = true
+test_block_dir = "down"
+test_stationary = true
 
 [node name="Horse" parent="." unique_id=1732788455 instance=ExtResource("3_horse")]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.2023535, 0, -1.9285519)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.2023535, 0, -7.0910664)
 
 [node name="UI" type="CanvasLayer" parent="." unique_id=771204581]
 layer = 2
