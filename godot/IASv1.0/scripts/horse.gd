@@ -7,25 +7,31 @@ extends CharacterBody3D
 
 @export_group("速度")
 @export var walk_speed: float = 1.8       # 低于此值播 walk
-@export var trot_speed: float = 3.6       # 低于此值播 trot
-@export var canter_speed: float = 6.0     # 低于此值播 canter，之上播 gallop
-@export var gallop_speed: float = 9.0     # 最大前进速度
+@export var trot_speed: float = 7.2       # 低于此值播 trot
+@export var canter_speed: float = 12.0     # 低于此值播 canter，之上播 gallop
+@export var gallop_speed: float = 18.0     # 最大前进速度
 @export var back_speed: float = 1.5       # 倒退最大速度
-@export var accel: float = 5.0            # 加速（倒退用）
-@export var brake: float = 8.0            # 减速
-@export var speed_up_time: float = 3.0    # 从静止到最高速的时间（平滑）
+@export var accel: float = 2.0            # 加速（倒退用）
+@export var brake: float = 4.0            # 减速
+@export var speed_up_time: float = 7.0
+@export var speed_up_curve: float = 1.5
+@export var forward_start_speed: float = 3.6
+@export var trot_start_speed: float = 7.2    # 从静止到最高速的时间（平滑）
 
 @export_group("转向")
 @export var turn_pivot_side_offset: float = 1.0
-@export var turn_speed: float = 2.2       # 弧度/秒（低速）
-@export var turn_speed_fast: float = 1.1  # 弧度/秒（高速时转向变钝）
+@export var turn_speed: float = 1.0       # 弧度/秒（低速）
+@export var turn_speed_fast: float = 0.5  # 弧度/秒（高速时转向变钝）
 
 @export_group("跳跃")
 @export var jump_velocity: float = 5.5
 @export var gravity: float = 12.0
 
 @export_group("动画")
-@export var gait_fade: float = 0.25       # 步态之间交叉淡化时长
+@export var gait_hysteresis: float = 0.25
+@export var gait_anim_scale_min: float = 0.15
+@export var gait_anim_scale_max: float = 1.45
+@export var gait_fade: float = 0.35       # 步态之间交叉淡化时长
 
 @export var ride_bone_name: String = "spine.005"   # 骑手附着骨骼（随该骨骼动画一起动）
 @export var ride_bone_offset: Vector3 = Vector3.ZERO  # 相对该骨骼的落点偏移（X左右 / Y高低 / Z前后，随骨骼旋转）
@@ -35,12 +41,14 @@ var _ride_bone: int = -1
 
 var speed: float = 0.0
 var _speed_up_t: float = 0.0
+var _walk_mode: bool = false
 var has_rider: bool = false
 var rider: Node3D = null
 var steer_locked: bool = false   # 下马动画期间锁定 A/D 转向
 
 var _ap: AnimationPlayer
 var _last_gait: String = ""
+var _gait_tier: int = 0
 var _gaits := ["idle", "walk", "trot", "canter", "gallop", "walk_back", "turn_in_place_left", "turn_in_place_right"]
 
 # 转向：用 turn_left / turn_right 动画驱动（按住正放并停在末帧，松开反放回正）
@@ -103,6 +111,7 @@ func _physics_process(delta: float) -> void:
 	if has_rider:
 		fwd = Input.get_axis("move_back", "move_forward")
 		turn = 0.0 if steer_locked else Input.get_axis("move_left", "move_right")
+	_walk_mode = has_rider and rider != null and bool(rider.get("is_walking"))
 	_update_speed(fwd, delta)
 	_update_gravity(delta)
 	if is_on_floor():
@@ -171,7 +180,10 @@ func _update_speed(fwd: float, delta: float) -> void:
 		# 前进：3 秒内用 smoothstep 从 0 平滑加速到最高速
 		_speed_up_t = minf(_speed_up_t + delta, maxf(speed_up_time, 0.001))
 		var p: float = clampf(_speed_up_t / maxf(speed_up_time, 0.001), 0.0, 1.0)
-		target = gallop_speed * smoothstep(0.0, 1.0, p)
+		target = gallop_speed * pow(p, maxf(speed_up_curve, 0.01))
+		target = maxf(target, forward_start_speed if _walk_mode else trot_start_speed)
+		if _walk_mode:
+			target = minf(target, walk_speed)
 		speed = move_toward(speed, target, brake * delta)
 	elif fwd < -0.01:
 		# 倒退保持原来的线性加速
@@ -213,24 +225,62 @@ func _update_gait(turn: float = 0.0) -> void:
 			gait = "turn_in_place_right" if turn > 0.0 else "turn_in_place_left"
 		else:
 			gait = "idle"
-	elif speed < walk_speed:
-		gait = "walk"
-	elif speed < trot_speed:
-		gait = "trot"
-	elif speed < canter_speed:
-		gait = "canter"
 	else:
-		gait = "gallop"
+		var min_tier: int = 1 if _walk_mode else 2
+		if _gait_tier < min_tier:
+			_gait_tier = min_tier
+		var h: float = gait_hysteresis
+		if _gait_tier == 1 and speed >= walk_speed + h:
+			_gait_tier = 2
+		elif _gait_tier == 2:
+			if speed >= trot_speed + h:
+				_gait_tier = 3
+			elif speed < walk_speed - h:
+				_gait_tier = 1
+		elif _gait_tier == 3:
+			if speed >= canter_speed + h:
+				_gait_tier = 4
+			elif speed < trot_speed - h:
+				_gait_tier = 2
+		elif _gait_tier == 4 and speed < canter_speed - h:
+			_gait_tier = 3
+		if _gait_tier < min_tier:
+			_gait_tier = min_tier
+		gait = ["walk", "trot", "canter", "gallop"][_gait_tier - 1]
+	if speed <= 0.15:
+		_gait_tier = 0
 	if gait != _last_gait:
 		_play(gait)
+	_sync_gait_speed(gait)
 
 func _play_jump() -> void:
 	if _ap and _ap.has_animation("jump") and _last_gait != "jump":
 		_ap.get_animation("jump").loop_mode = Animation.LOOP_NONE
 		_ap.play("jump", 0.1)
+		_ap.speed_scale = 1.0
 		_last_gait = "jump"
 
 func _play(anim: String) -> void:
 	if _ap and _ap.has_animation(anim):
 		_ap.play(anim, gait_fade)
 		_last_gait = anim
+
+func _sync_gait_speed(gait: String) -> void:
+	if _ap == null:
+		return
+	var nominal: float = 0.0
+	match gait:
+		"walk":
+			nominal = walk_speed
+		"trot":
+			nominal = trot_speed
+		"canter":
+			nominal = canter_speed
+		"gallop":
+			nominal = gallop_speed
+		"walk_back":
+			nominal = back_speed
+	if nominal > 0.001:
+		_ap.speed_scale = clampf(absf(speed) / nominal, gait_anim_scale_min, gait_anim_scale_max)
+	else:
+		_ap.speed_scale = 1.0

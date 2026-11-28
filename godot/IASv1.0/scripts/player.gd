@@ -1359,6 +1359,7 @@ func _on_block_area_entered(area: Area3D) -> void:
 		return
 	_last_blocked_enemy_serial = serial
 	_weapon_contact = true
+	_apply_block_feedback(Vector3.ZERO, Vector3.ZERO, 1.0)
 	if enemy.has_method("on_weapon_clash"):
 		enemy.on_weapon_clash(block_dir)
 
@@ -1486,6 +1487,11 @@ func _set_blocking(active: bool):
 		block_dir = ""
 		last_anim_state = ""
 
+func on_block_success(_attack_dir: String, impact_speed: float, hit_normal: Vector3) -> void:
+	if not is_blocking:
+		return
+	_apply_block_feedback(Vector3.ZERO, hit_normal, impact_speed)
+
 func is_in_block_window() -> bool:
 	return is_attacking and weapon_hitbox != null and not weapon_hitbox.disabled
 
@@ -1582,6 +1588,7 @@ func take_damage(amount: float, _attack_dir: String = ""):
 		if not _weapon_contact:
 			if enemy and enemy.has_method("on_weapon_clash"):
 				enemy.on_weapon_clash(block_dir)
+			_apply_block_feedback(Vector3.ZERO, Vector3.ZERO, 1.0)
 		return
 	if animation_tree and not animation_tree.active:
 		animation_tree.active = true

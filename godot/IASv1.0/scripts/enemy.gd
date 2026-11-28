@@ -514,6 +514,8 @@ func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _
 			var dir: String = String(player.try_block_incoming(_attack_dir, _attack_serial))
 			if dir != "":
 				on_weapon_clash(dir)
+				if player.has_method("on_block_success"):
+					player.on_block_success(_attack_dir, _impact_speed, _hit_normal)
 	elif is_blocking and bool(player.get("is_attacking")):
 		var incoming: String = String(player.get("current_attack"))
 		var serial: int = int(player.get("attack_gen"))
