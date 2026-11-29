@@ -15,6 +15,7 @@
 @export var max_health: float = 100.0
 @export var attack_damage: float = 25.0
 @export var attack_cooldown: float = 1.4
+@export var clash_stall_time: float = 0.25
 @export var block_chance: float = 0.35
 @export var block_duration: float = 0.9
 @export var active: bool = true
@@ -59,8 +60,6 @@ var _attack_serial: int = 0
 var _blocked_attack_serial: int = -1
 var _last_blocked_player_serial: int = -1
 var _weapon_socket: Node3D = null
-var _weapon_socket_base: Vector3 = Vector3.ZERO
-var _block_recoil_tween: Tween = null
 
 func _ready() -> void:
 	_spawn_position = global_position
@@ -72,8 +71,6 @@ func _ready() -> void:
 		target = get_tree().get_first_node_in_group("player") as CharacterBody3D
 	_ensure_weapon()
 	_weapon_socket = get_node_or_null("Model/ren/Skeleton3D/WeaponSocket") as Node3D
-	if _weapon_socket:
-		_weapon_socket_base = _weapon_socket.position
 	if model_ap:
 		_hand_reach = _sample_hand_reach()
 		_setup_layered_anim()
@@ -129,6 +126,7 @@ func _setup_layered_anim() -> void:
 	]
 	var move_sm := _make_anim_states(move_names, 0.15)
 	var attack_sm := _make_anim_states(attack_names, 0.10)
+	_disable_block_auto_transitions(attack_sm)
 	var root := AnimationNodeBlendTree.new()
 	root.add_node("move", move_sm, Vector2(0, 0))
 	root.add_node("attack", attack_sm, Vector2(240, 0))
@@ -179,6 +177,12 @@ func _make_anim_states(names: Array[String], fade: float) -> AnimationNodeStateM
 			tr.switch_mode = AnimationNodeStateMachineTransition.SWITCH_MODE_IMMEDIATE
 			sm.add_transition(a, b, tr)
 	return sm
+
+func _disable_block_auto_transitions(sm: AnimationNodeStateMachine) -> void:
+	for i in sm.get_transition_count():
+		var from_name: String = String(sm.get_transition_from(i))
+		if from_name.begins_with("s_block"):
+			sm.get_transition(i).advance_mode = 0
 
 func _physics_process(delta: float) -> void:
 	if not active or _dead:
@@ -322,7 +326,9 @@ func _decide(dist: float) -> void:
 		return
 
 	# 进入最大/最小攻击范围就出手，不等到最佳距离
-	var player_attacking: bool = bool(target.get("is_attacking")) or bool(target.get("is_charging"))
+	var player_attacking: bool = false
+	if target and target.has_method("is_in_block_window"):
+		player_attacking = bool(target.is_in_block_window())
 	if player_attacking and not test_no_block and _player_attack_from_front():
 		_start_block()
 		return
@@ -421,7 +427,11 @@ func _start_attack() -> void:
 		can_attack = true
 
 func is_in_block_window() -> bool:
-	return is_attacking and weapon_hitbox != null and not weapon_hitbox.disabled
+	if not is_attacking or weapon_hitbox == null or weapon_hitbox.disabled:
+		return false
+	if _attack_sm == null:
+		return false
+	return String(_attack_sm.get_current_node()).ends_with("_swing")
 
 func on_weapon_clash(_block_dir: String = "") -> void:
 	# 挥击前14帧被格挡：当前碰撞帧回退一帧，再回正继续
@@ -442,12 +452,13 @@ func on_weapon_clash(_block_dir: String = "") -> void:
 		_anim_tree.process_callback = 2
 		_anim_tree.advance(-step)
 	await get_tree().create_timer(maxf(step, 0.03)).timeout
+	weapon_hitbox.disabled = true
+	await get_tree().create_timer(clash_stall_time).timeout
 	_clash_active = false
 	if _dead:
 		return
 	if _anim_tree:
 		_anim_tree.process_callback = old_callback
-	weapon_hitbox.disabled = true
 	is_attacking = false
 	_play_idle()
 	can_attack = true
@@ -516,29 +527,13 @@ func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _
 				on_weapon_clash(dir)
 				if player.has_method("on_block_success"):
 					player.on_block_success(_attack_dir, _impact_speed, _hit_normal)
-	elif is_blocking and bool(player.get("is_attacking")):
+	elif is_blocking and player.has_method("is_in_block_window") and bool(player.is_in_block_window()):
 		var incoming: String = String(player.get("current_attack"))
 		var serial: int = int(player.get("attack_gen"))
 		var dir: String = try_block_incoming(incoming, serial)
 		if dir != "":
-			_apply_block_feedback(_hit_normal, _impact_speed)
 			if player.has_method("on_weapon_clash"):
 				player.on_weapon_clash(dir)
-
-func _apply_block_feedback(hit_normal: Vector3, impact_speed: float) -> void:
-	if _weapon_socket == null:
-		return
-	var world_dir: Vector3 = -hit_normal
-	if world_dir.length_squared() < 0.0001:
-		world_dir = global_transform.basis.z
-	var local_dir: Vector3 = _weapon_socket.global_transform.basis.inverse() * world_dir.normalized()
-	var amount: float = clampf(impact_speed * 0.012, 0.04, 0.16)
-	if _block_recoil_tween:
-		_block_recoil_tween.kill()
-	_block_recoil_tween = create_tween()
-	_block_recoil_tween.tween_property(_weapon_socket, "position", _weapon_socket_base + local_dir * amount, 0.045)
-	_block_recoil_tween.tween_interval(0.035)
-	_block_recoil_tween.tween_property(_weapon_socket, "position", _weapon_socket_base, 0.11)
 
 func try_block_incoming(attack_dir: String, serial: int) -> String:
 	if not is_blocking:
@@ -576,7 +571,7 @@ func _travel_lower(anim: String) -> void:
 func _play(anim: String, blend: float = 0.12) -> void:
 	if _anim_tree and _move_sm and _attack_sm:
 		if anim.begins_with("s_attack_") or anim.begins_with("s_block_") or anim.begins_with("s_blocked_") or anim == "hit_weapon":
-			if anim.begins_with("s_blocked_") or anim.begins_with("s_block_success_") or anim.ends_with("_recover"):
+			if anim.begins_with("s_blocked_") or anim.ends_with("_recover"):
 				_attack_sm.start(StringName(anim))
 			else:
 				_attack_sm.travel(StringName(anim))

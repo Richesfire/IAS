@@ -12,15 +12,11 @@ size = Vector3(4.013794, 2.5, 5)
 
 [node name="Horse" type="CharacterBody3D" unique_id=1985470082 groups=["horse"]]
 script = ExtResource("1_horse")
-trot_speed = 7.2
-canter_speed = 12.0
-gallop_speed = 18.0
-accel = 2.0
-brake = 4.0
-forward_start_speed = 3.6
-trot_start_speed = 7.2
-turn_speed = 1.0
-turn_speed_fast = 0.5
+gallop_start_speed = 10.0
+gallop_speed = 12.0
+accel = 4.0
+decel = 2.0
+gait_fade = 0.5
 
 [node name="Model" parent="." unique_id=1415816563 instance=ExtResource("2_model")]
 transform = Transform3D(-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0)

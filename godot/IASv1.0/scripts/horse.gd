@@ -1,22 +1,19 @@
 extends CharacterBody3D
 
 # ============================================================
-# 马匹控制：速度驱动步态(idle/walk/trot/canter/gallop) + 转向 + 跳跃
+# 马匹控制：速度驱动步态(idle/walk/trot/gallop) + 转向 + 跳跃
 # 上马后读玩家输入；未骑乘时保持原地待机
 # ============================================================
 
 @export_group("速度")
 @export var walk_speed: float = 1.8       # 低于此值播 walk
 @export var trot_speed: float = 7.2       # 低于此值播 trot
-@export var canter_speed: float = 12.0     # 低于此值播 canter，之上播 gallop
+@export var gallop_start_speed: float = 16.0  # 高于此值播 gallop
 @export var gallop_speed: float = 18.0     # 最大前进速度
 @export var back_speed: float = 1.5       # 倒退最大速度
-@export var accel: float = 2.0            # 加速（倒退用）
-@export var brake: float = 4.0            # 减速
-@export var speed_up_time: float = 7.0
-@export var speed_up_curve: float = 1.5
-@export var forward_start_speed: float = 3.6
-@export var trot_start_speed: float = 7.2    # 从静止到最高速的时间（平滑）
+@export var accel: float = 6.0             # 加速
+@export var decel: float = 5.0             # 减速
+@export var idle_stop_speed: float = 1.0   # 低于此速度直接收住
 
 @export_group("转向")
 @export var turn_pivot_side_offset: float = 1.0
@@ -40,7 +37,6 @@ var _ride_bone: int = -1
 @onready var mount_area: Area3D = get_node_or_null("MountArea") as Area3D
 
 var speed: float = 0.0
-var _speed_up_t: float = 0.0
 var _walk_mode: bool = false
 var has_rider: bool = false
 var rider: Node3D = null
@@ -49,7 +45,7 @@ var steer_locked: bool = false   # 下马动画期间锁定 A/D 转向
 var _ap: AnimationPlayer
 var _last_gait: String = ""
 var _gait_tier: int = 0
-var _gaits := ["idle", "walk", "trot", "canter", "gallop", "walk_back", "turn_in_place_left", "turn_in_place_right"]
+var _gaits := ["idle", "walk", "trot", "gallop", "walk_back", "turn_in_place_left", "turn_in_place_right"]
 
 # 转向：用 turn_left / turn_right 动画驱动（按住正放并停在末帧，松开反放回正）
 # 只让这两个动画控制这些骨骼，其余骨骼交给步态动画
@@ -57,10 +53,10 @@ const TURN_KEEP_BONES := ["spine.004", "spine.006", "neck.002", "neck.004"]
 var _turn_ap: AnimationPlayer = null
 var _turn_dir: int = 0        # -1 左, 0 无, 1 右
 var _turn_t: float = 0.0      # 转向动画当前进度（秒），手动推进/回退
-var _dbg_acc: float = 0.0     # 临时调试计时
 @export var turn_out_time: float = 0.35   # 松开后回正所需时间（秒）
 
 func _ready() -> void:
+	process_physics_priority = -1
 	add_to_group("horse")
 	_skel = find_child("Skeleton3D", true, false)
 	var _rb := get_node_or_null("RideBone")
@@ -151,13 +147,6 @@ func _update_turn_head(delta: float) -> void:
 	# 关键：speed=0 + 手动 seek。绝不"自然播完"——播完播放器会释放姿态、骨骼回落步态中位。
 	_turn_ap.speed_scale = 0.0
 	_turn_ap.seek(_turn_t, true)
-	# ---- 临时调试（定位"瞬间回落/转回无效"）----
-	_dbg_acc += delta
-	if _dbg_acc >= 0.5:
-		_dbg_acc = 0.0
-		print("[horse.turn] in=", turn, " dir=", _turn_dir, " t=", _turn_t, "/", length,
-			" cur=", _turn_ap.current_animation, " pos=", _turn_ap.current_animation_position,
-			" active=", _turn_ap.is_playing())
 
 func _switch_turn(dir: int) -> void:
 	_turn_dir = dir
@@ -175,24 +164,16 @@ func _strip_turn_tracks(anim: Animation) -> void:
 		i -= 1
 
 func _update_speed(fwd: float, delta: float) -> void:
-	var target: float = 0.0
 	if fwd > 0.01:
-		# 前进：3 秒内用 smoothstep 从 0 平滑加速到最高速
-		_speed_up_t = minf(_speed_up_t + delta, maxf(speed_up_time, 0.001))
-		var p: float = clampf(_speed_up_t / maxf(speed_up_time, 0.001), 0.0, 1.0)
-		target = gallop_speed * pow(p, maxf(speed_up_curve, 0.01))
-		target = maxf(target, forward_start_speed if _walk_mode else trot_start_speed)
-		if _walk_mode:
-			target = minf(target, walk_speed)
-		speed = move_toward(speed, target, brake * delta)
+		var target: float = walk_speed if _walk_mode else gallop_speed
+		speed = move_toward(speed, target, accel * delta)
 	elif fwd < -0.01:
-		# 倒退保持原来的线性加速
-		_speed_up_t = 0.0
-		target = back_speed * fwd
+		var target: float = back_speed * fwd
 		speed = move_toward(speed, target, accel * delta)
 	else:
-		_speed_up_t = 0.0
-		speed = move_toward(speed, 0.0, brake * delta)
+		speed = move_toward(speed, 0.0, decel * delta)
+		if speed < idle_stop_speed:
+			speed = 0.0
 	# 沿「马自身的前方」移动（跟随马的朝向），而不是世界 -Z
 	var forward: Vector3 = -global_transform.basis.z
 	velocity.x = forward.x * speed
@@ -207,7 +188,7 @@ func _update_gravity(delta: float) -> void:
 func _update_turn(turn: float, delta: float) -> void:
 	if absf(turn) < 0.01:
 		return
-	var t: float = turn_speed if absf(speed) < canter_speed else turn_speed_fast
+	var t: float = turn_speed if absf(speed) < gallop_start_speed else turn_speed_fast
 	var side: float = 1.0 if turn > 0.0 else -1.0
 	var pivot_local := Vector3(side * turn_pivot_side_offset, 0.0, 0.0)
 	var pivot_before: Vector3 = global_transform * pivot_local
@@ -233,20 +214,15 @@ func _update_gait(turn: float = 0.0) -> void:
 		if _gait_tier == 1 and speed >= walk_speed + h:
 			_gait_tier = 2
 		elif _gait_tier == 2:
-			if speed >= trot_speed + h:
+			if speed >= gallop_start_speed + h:
 				_gait_tier = 3
 			elif speed < walk_speed - h:
 				_gait_tier = 1
-		elif _gait_tier == 3:
-			if speed >= canter_speed + h:
-				_gait_tier = 4
-			elif speed < trot_speed - h:
-				_gait_tier = 2
-		elif _gait_tier == 4 and speed < canter_speed - h:
-			_gait_tier = 3
+		elif _gait_tier == 3 and speed < gallop_start_speed - h:
+			_gait_tier = 2
 		if _gait_tier < min_tier:
 			_gait_tier = min_tier
-		gait = ["walk", "trot", "canter", "gallop"][_gait_tier - 1]
+		gait = ["walk", "trot", "gallop"][_gait_tier - 1]
 	if speed <= 0.15:
 		_gait_tier = 0
 	if gait != _last_gait:
@@ -274,8 +250,6 @@ func _sync_gait_speed(gait: String) -> void:
 			nominal = walk_speed
 		"trot":
 			nominal = trot_speed
-		"canter":
-			nominal = canter_speed
 		"gallop":
 			nominal = gallop_speed
 		"walk_back":
