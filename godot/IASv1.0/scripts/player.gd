@@ -1,4 +1,4 @@
-﻿extends CharacterBody3D
+extends CharacterBody3D
 
 # ============================================================
 # 玩家控制器 —— 上半身(战斗) / 下半身(移动) 分层状态机
@@ -598,7 +598,7 @@ func _apply_ride_twist(delta: float) -> void:
 	var aiming: bool = is_charging or is_attacking or is_blocking or is_recovering
 	var turn: float = 0.0 if aiming else Input.get_axis("move_left", "move_right")
 	_ride_twist = move_toward(_ride_twist, turn, ride_twist_speed * delta)
-	for pair in [["Spine", deg_to_rad(2.0)], ["Chest", deg_to_rad(2.5)]]:
+	for pair in [["Spine", deg_to_rad(3.5)], ["Chest", deg_to_rad(5.5)]]:
 		var idx: int = skeleton.find_bone(pair[0])
 		if idx < 0:
 			continue
@@ -1406,9 +1406,51 @@ func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _
 			if enemy.has_method("on_weapon_clash"):
 				enemy.on_weapon_clash(dir)
 
-func _apply_block_feedback(_hit_point: Vector3, _hit_normal: Vector3, impact_speed: float) -> void:
+func _apply_block_feedback(hit_point: Vector3, hit_normal: Vector3, impact_speed: float) -> void:
 	_cam_shake_time = 0.12
 	_cam_shake_amp = clampf(impact_speed * 0.0025, 0.015, 0.07)
+	_spawn_block_spark(hit_point, hit_normal)
+
+func _spawn_block_spark(hit_point: Vector3, hit_normal: Vector3) -> void:
+	if get_tree().current_scene == null:
+		return
+	var point: Vector3 = hit_point
+	if point.length_squared() < 0.0001:
+		point = _weapon_socket.global_position if _weapon_socket else global_position + Vector3(0, 1.2, 0)
+	var normal: Vector3 = hit_normal
+	if normal.length_squared() < 0.0001:
+		normal = global_transform.basis.z
+	var particles := GPUParticles3D.new()
+	particles.amount = 12
+	particles.lifetime = 0.22
+	particles.one_shot = true
+	particles.explosiveness = 1.0
+	particles.emitting = false
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(0.015, 0.015, 0.055)
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.albedo_color = Color(1.0, 0.82, 0.35)
+	material.emission_enabled = true
+	material.emission = Color(1.0, 0.65, 0.2)
+	material.emission_energy_multiplier = 4.0
+	mesh.material = material
+	particles.draw_pass_1 = mesh
+	var process := ParticleProcessMaterial.new()
+	process.direction = normal.normalized()
+	process.spread = 70.0
+	process.initial_velocity_min = 1.2
+	process.initial_velocity_max = 3.8
+	process.gravity = Vector3(0, -5.0, 0)
+	process.scale_min = 0.5
+	process.scale_max = 1.2
+	particles.process_material = process
+	get_tree().current_scene.add_child(particles)
+	particles.global_position = point
+	particles.emitting = true
+	await get_tree().create_timer(0.6).timeout
+	if is_instance_valid(particles):
+		particles.queue_free()
 
 func try_block_incoming(attack_dir: String, serial: int) -> String:
 	if not is_blocking:
