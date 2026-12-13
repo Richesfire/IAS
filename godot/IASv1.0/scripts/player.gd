@@ -509,6 +509,9 @@ func _mount(h: Node3D, side: int = 0):
 	if move_sm:
 		move_sm.start(_mount_base_anim)   # 全身播放对应侧的上马动画
 	await get_tree().create_timer(_get_anim_length(String(_mount_base_anim), 1.0)).timeout
+	# Restore weapon contacts independently of the rider's body collision.
+	if weapon_area:
+		weapon_area.monitoring = true
 	is_mounting = false                  # 播完：下半身保持末帧，上半身恢复常规
 
 func _dismount_last_ground_pos() -> Vector3:
@@ -531,6 +534,8 @@ func _dismount():
 	if mount_horse == null:
 		return
 	is_dismounting = true
+	if weapon_area:
+		weapon_area.monitoring = false
 	mount_horse.set("steer_locked", true)   # 下马动画期间禁止马转向
 	# 下马侧按摄像机视角定（左右共用同一骑乘机位，镜头在哪侧就从哪侧下）
 	var cam_side: float = 0.0
@@ -1760,7 +1765,7 @@ func on_block_success(_attack_dir: String, impact_speed: float, hit_normal: Vect
 	_apply_block_feedback(other, hit_normal, impact_speed)
 
 func _strike_live() -> bool:
-	return is_attacking and not is_blocking and _blocked_attack_gen != attack_gen and BlockRules.striking(attack_sm, current_attack)
+	return not is_mounting and not is_dismounting and is_attacking and not is_blocking and _blocked_attack_gen != attack_gen and BlockRules.striking(attack_sm, current_attack)
 
 func is_in_block_window() -> bool:
 	return weapon_hitbox != null and not weapon_hitbox.disabled and _strike_live()
