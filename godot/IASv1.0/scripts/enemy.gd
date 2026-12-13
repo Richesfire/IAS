@@ -1,4 +1,12 @@
-﻿extends CharacterBody3D
+extends CharacterBody3D
+
+var _guard_recoil := preload("res://scripts/guard_recoil.gd").new()
+
+const CharacterMotion = preload("res://scripts/character_motion.gd")
+
+const HitBlood = preload("res://scripts/hit_blood.gd")
+
+const BlockRules = preload("res://scripts/block_rules.gd")
 
 # ============================================================
 # 敌人：真实持武器战斗 + 保持距离 + 随机攻击/格挡
@@ -51,6 +59,7 @@ var _move_sm: AnimationNodeStateMachinePlayback = null
 var _attack_sm: AnimationNodeStateMachinePlayback = null
 var _fill_full_width: float = 84.0
 var _hit_stun: float = 0.0
+var _hit_generation := 0
 var _spawn_position: Vector3 = Vector3.ZERO
 var _spawn_rotation: Vector3 = Vector3.ZERO
 var _saved_layer: int = 1
@@ -58,7 +67,7 @@ var _saved_mask: int = 1
 var _clash_active: bool = false
 var _attack_serial: int = 0
 var _blocked_attack_serial: int = -1
-var _last_blocked_player_serial: int = -1
+var _last_resolved_player_serial: int = -1
 var _weapon_socket: Node3D = null
 
 func _ready() -> void:
@@ -70,8 +79,10 @@ func _ready() -> void:
 	if active:
 		target = get_tree().get_first_node_in_group("player") as CharacterBody3D
 	_ensure_weapon()
+	_guard_recoil.setup(self, $Model/ren/Skeleton3D, &"_block_dir")
 	_weapon_socket = get_node_or_null("Model/ren/Skeleton3D/WeaponSocket") as Node3D
 	if model_ap:
+		CharacterMotion.install(model_ap)
 		_hand_reach = _sample_hand_reach()
 		_setup_layered_anim()
 		if test_stationary and test_force_attack_dir != "":
@@ -122,7 +133,7 @@ func _setup_layered_anim() -> void:
 		"s_attack_up_raise", "s_attack_up_swing", "s_attack_up_recover",
 		"s_attack_thrust_raise", "s_attack_thrust_swing", "s_attack_thrust_recover",
 		"s_block_left", "s_block_right", "s_block_up", "s_block_down",
-		"hit_weapon"
+		"hit_empty"
 	]
 	var move_sm := _make_anim_states(move_names, 0.15)
 	var attack_sm := _make_anim_states(attack_names, 0.10)
@@ -143,7 +154,9 @@ func _setup_layered_anim() -> void:
 	])
 	root.add_node("blend", blend, Vector2(480, 0))
 	root.connect_node("blend", 0, "move")
-	root.connect_node("blend", 1, "attack")
+	root.add_node("rebound", AnimationNodeTimeScale.new(), Vector2(360, 120))
+	root.connect_node("rebound", 0, "attack")
+	root.connect_node("blend", 1, "rebound")
 	root.connect_node("output", 0, "blend")
 
 	var tree := AnimationTree.new()
@@ -187,6 +200,8 @@ func _disable_block_auto_transitions(sm: AnimationNodeStateMachine) -> void:
 func _physics_process(delta: float) -> void:
 	if not active or _dead:
 		return
+	if is_attacking and not is_blocking:
+		BlockRules.sync_strike(weapon_hitbox, weapon_area, _strike_live(), attack_damage)
 	if test_force_aggro:
 		_aggro = true
 	if test_stationary:
@@ -197,12 +212,19 @@ func _physics_process(delta: float) -> void:
 		velocity.x = 0.0
 		velocity.z = 0.0
 	if _hit_stun > 0.0:
-		_hit_stun = maxf(_hit_stun - delta, 0.0)
-		velocity.x = move_toward(velocity.x, 0.0, move_speed * 5.0 * delta)
-		velocity.z = move_toward(velocity.z, 0.0, move_speed * 5.0 * delta)
-		velocity.y = -0.2 if is_on_floor() else velocity.y - 9.8 * delta
-		move_and_slide()
-		return
+		_hit_stun = BlockRules.tick_stun(_hit_stun, delta)
+		if _hit_stun > 0.0:
+			if target != null:
+				_move_state(delta, BlockRules.STUN_SPEED)
+			var horizontal := Vector2(velocity.x, velocity.z).limit_length(move_speed * BlockRules.STUN_SPEED)
+			velocity.x = horizontal.x
+			velocity.z = horizontal.y
+			velocity.y = -0.2 if is_on_floor() else velocity.y - 9.8 * delta
+			move_and_slide()
+			return
+		_anim_tree.set("parameters/rebound/scale", 1.0)
+		can_attack = true
+		_play_idle()
 	if test_block_only:
 		if target == null:
 			target = get_tree().get_first_node_in_group("player") as CharacterBody3D
@@ -352,7 +374,7 @@ func _player_attack_from_front() -> bool:
 		return false
 	return player_forward.normalized().dot(to_enemy.normalized()) > 0.2
 
-func _move_state(delta: float) -> void:
+func _move_state(delta: float, speed_factor := 1.0) -> void:
 	if test_stationary:
 		velocity.x = 0.0
 		velocity.z = 0.0
@@ -366,11 +388,11 @@ func _move_state(delta: float) -> void:
 	var dir: Vector3 = to_target.normalized()
 	match _state:
 		"chase":
-			velocity.x = dir.x * move_speed
-			velocity.z = dir.z * move_speed
+			velocity.x = dir.x * move_speed * speed_factor
+			velocity.z = dir.z * move_speed * speed_factor
 		"retreat":
-			velocity.x = -dir.x * move_speed
-			velocity.z = -dir.z * move_speed
+			velocity.x = -dir.x * move_speed * speed_factor
+			velocity.z = -dir.z * move_speed * speed_factor
 		_:
 			velocity.x = move_toward(velocity.x, 0.0, move_speed * 4.0 * delta)
 			velocity.z = move_toward(velocity.z, 0.0, move_speed * 4.0 * delta)
@@ -384,9 +406,11 @@ func _face_target(delta: float) -> void:
 	rotation.y = lerp_angle(rotation.y, target_yaw, 8.0 * delta)
 
 func _start_attack() -> void:
-	if is_attacking or is_blocking or not can_attack or target == null:
+	if _dead or _hit_stun > 0.0 or is_attacking or is_blocking or not can_attack or target == null:
 		return
 	_attack_serial += 1
+	var swing_serial := _attack_serial
+	var hit_before := _hit_generation
 	can_attack = false
 	is_attacking = true
 	_state = "attack"
@@ -399,18 +423,19 @@ func _start_attack() -> void:
 	var swing_name: String = "s_attack_" + _attack_dir + "_swing"
 	_play(raise_name)
 	await get_tree().create_timer(_anim_len(raise_name)).timeout
-	if _dead:
+	if _dead or hit_before != _hit_generation:
 		return
 	_play(swing_name)
 	if weapon_area:
 		weapon_area.attack_dir = _attack_dir
-	if weapon_hitbox:
-		weapon_hitbox.disabled = false
+	BlockRules.sync_strike(weapon_hitbox, weapon_area, false, attack_damage)
 	var swing_len: float = _anim_len(swing_name)
 	await get_tree().create_timer(swing_len).timeout
+	if hit_before != _hit_generation or swing_serial != _attack_serial or _blocked_attack_serial == swing_serial:
+		return
 	if weapon_hitbox:
 		weapon_hitbox.disabled = true
-	if _dead:
+	if _dead or hit_before != _hit_generation:
 		return
 	if _blocked_attack_serial == _attack_serial:
 		return
@@ -418,53 +443,39 @@ func _start_attack() -> void:
 	if model_ap and model_ap.has_animation(recover_name):
 		_play(recover_name)
 		await get_tree().create_timer(_anim_len(recover_name)).timeout
-	if _dead:
+	if _dead or hit_before != _hit_generation:
 		return
 	_play_idle()
 	is_attacking = false
 	await get_tree().create_timer(attack_cooldown).timeout
-	if not _dead:
+	if not _dead and hit_before == _hit_generation:
 		can_attack = true
 
+func _strike_live() -> bool:
+	return is_attacking and not is_blocking and _blocked_attack_serial != _attack_serial and BlockRules.striking(_attack_sm, _attack_dir)
+
 func is_in_block_window() -> bool:
-	if not is_attacking or weapon_hitbox == null or weapon_hitbox.disabled:
-		return false
-	if _attack_sm == null:
-		return false
-	return String(_attack_sm.get_current_node()).ends_with("_swing")
+	return weapon_hitbox != null and not weapon_hitbox.disabled and _strike_live()
+
+var _rebound: Tween
 
 func on_weapon_clash(_block_dir: String = "") -> void:
-	# 挥击前14帧被格挡：当前碰撞帧回退一帧，再回正继续
-	if _clash_active or _blocked_attack_serial == _attack_serial:
+	if _clash_active or _blocked_attack_serial == _attack_serial or not is_in_block_window():
 		return
-	if not is_in_block_window():
-		return
-	var anim_name: String = String(_attack_sm.get_current_node())
-	var anim: Animation = model_ap.get_animation(anim_name)
-	if anim == null:
-		return
-	var step: float = anim.step if anim.step > 0.0 else 1.0 / 30.0
 	_blocked_attack_serial = _attack_serial
 	_clash_active = true
-	var old_callback: int = 0
-	if _anim_tree:
-		old_callback = _anim_tree.process_callback
-		_anim_tree.process_callback = 2
-		_anim_tree.advance(-step)
-	await get_tree().create_timer(maxf(step, 0.03)).timeout
-	weapon_hitbox.disabled = true
-	await get_tree().create_timer(clash_stall_time).timeout
+	weapon_hitbox.set_deferred("disabled", true)
+	_rebound = BlockRules.rebound(self, _anim_tree, _attack_sm, ^"parameters/blend/blend_amount", clash_stall_time, _finish_rebound)
+
+func _finish_rebound() -> void:
+	_anim_tree.set("parameters/rebound/scale", 1.0)
 	_clash_active = false
-	if _dead:
-		return
-	if _anim_tree:
-		_anim_tree.process_callback = old_callback
 	is_attacking = false
-	_play_idle()
 	can_attack = true
+	_rebound = null
 
 func _start_block() -> void:
-	if is_attacking or is_blocking:
+	if _dead or _hit_stun > 0.0 or is_attacking or is_blocking:
 		return
 	is_blocking = true
 	_state = "block"
@@ -492,20 +503,6 @@ func _block_dir_for_player() -> String:
 			return "down"
 	return ""
 
-func _block_direction_matches(attack_dir: String) -> bool:
-	if _block_dir == "" or attack_dir == "":
-		return false
-	match attack_dir:
-		"left":
-			return _block_dir == "right"
-		"right":
-			return _block_dir == "left"
-		"up":
-			return _block_dir == "up"
-		"thrust", "down":
-			return _block_dir == "down"
-	return false
-
 func _find_group_ancestor(node: Node, group_name: StringName) -> Node:
 	var n: Node = node
 	while n:
@@ -522,76 +519,35 @@ func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _
 		return
 	if is_attacking:
 		if player.has_method("try_block_incoming"):
-			var dir: String = String(player.try_block_incoming(_attack_dir, _attack_serial))
+			var dir: String = String(player.try_block_incoming(_attack_dir, _attack_serial, self))
 			if dir != "":
 				on_weapon_clash(dir)
 				if player.has_method("on_block_success"):
-					player.on_block_success(_attack_dir, _impact_speed, _hit_normal)
+					player.on_block_success(_attack_dir, _impact_speed, _hit_normal, weapon_area)
 	elif is_blocking and player.has_method("is_in_block_window") and bool(player.is_in_block_window()):
 		var incoming: String = String(player.get("current_attack"))
 		var serial: int = int(player.get("attack_gen"))
 		var dir: String = try_block_incoming(incoming, serial)
 		if dir != "":
-			_spawn_block_spark(_hit_point, _hit_normal)
 			if player.has_method("on_weapon_clash"):
-				player.on_weapon_clash(dir)
-
-func _spawn_block_spark(hit_point: Vector3, hit_normal: Vector3) -> void:
-	if get_tree().current_scene == null:
-		return
-	var point: Vector3 = hit_point
-	if point.length_squared() < 0.0001:
-		point = _weapon_socket.global_position if _weapon_socket else global_position + Vector3(0, 1.2, 0)
-	var normal: Vector3 = hit_normal
-	if normal.length_squared() < 0.0001:
-		normal = global_transform.basis.z
-	var particles := GPUParticles3D.new()
-	particles.amount = 12
-	particles.lifetime = 0.22
-	particles.one_shot = true
-	particles.explosiveness = 1.0
-	particles.emitting = false
-	var mesh := BoxMesh.new()
-	mesh.size = Vector3(0.015, 0.015, 0.055)
-	var material := StandardMaterial3D.new()
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	material.albedo_color = Color(1.0, 0.82, 0.35)
-	material.emission_enabled = true
-	material.emission = Color(1.0, 0.65, 0.2)
-	material.emission_energy_multiplier = 4.0
-	mesh.material = material
-	particles.draw_pass_1 = mesh
-	var process := ParticleProcessMaterial.new()
-	process.direction = normal.normalized()
-	process.spread = 70.0
-	process.initial_velocity_min = 1.2
-	process.initial_velocity_max = 3.8
-	process.gravity = Vector3(0, -5.0, 0)
-	process.scale_min = 0.5
-	process.scale_max = 1.2
-	particles.process_material = process
-	get_tree().current_scene.add_child(particles)
-	particles.global_position = point
-	particles.emitting = true
-	await get_tree().create_timer(0.6).timeout
-	if is_instance_valid(particles):
-		particles.queue_free()
+				player.on_weapon_clash(dir, weapon_area, _hit_normal, _impact_speed)
 
 func try_block_incoming(attack_dir: String, serial: int) -> String:
-	if not is_blocking:
+	if _hit_stun > 0.0 or not is_blocking:
 		return ""
-	if serial == _last_blocked_player_serial:
+	if serial == _last_resolved_player_serial:
 		return ""
-	if not _block_direction_matches(attack_dir):
+	if not BlockRules.matches(attack_dir, _block_dir):
 		return ""
-	_last_blocked_player_serial = serial
+	_last_resolved_player_serial = serial
+	_guard_recoil.impact(_block_dir, weapon_area)
 	return _block_dir
 
 func _on_weapon_area_entered(area: Area3D) -> void:
 	if _is_player_weapon(area):
 		_weapon_contact = true
-		if is_blocking and target and target.has_method("on_weapon_clash"):
-			target.on_weapon_clash(_block_dir)
+		if is_blocking and _player_in_block_window() and try_block_incoming(target.current_attack, target.attack_gen) != "":
+			target.on_weapon_clash(_block_dir, weapon_area)
 
 func _on_weapon_area_exited(area: Area3D) -> void:
 	if _is_player_weapon(area):
@@ -612,7 +568,7 @@ func _travel_lower(anim: String) -> void:
 
 func _play(anim: String, blend: float = 0.12) -> void:
 	if _anim_tree and _move_sm and _attack_sm:
-		if anim.begins_with("s_attack_") or anim.begins_with("s_block_") or anim.begins_with("s_blocked_") or anim == "hit_weapon":
+		if anim.begins_with("s_attack_") or anim.begins_with("s_block_") or anim.begins_with("s_blocked_") or anim == "hit_empty":
 			if anim.begins_with("s_blocked_") or anim.ends_with("_recover"):
 				_attack_sm.start(StringName(anim))
 			else:
@@ -719,32 +675,44 @@ func _player_in_block_window() -> bool:
 		return bool(target.is_in_block_window())
 	return false
 
-func take_damage(amount: float, _attack_dir_from_attacker: String = "") -> void:
-	if _dead:
+func take_damage(amount: float, _attack_dir_from_attacker: String = "", source: Node = null) -> void:
+	if _dead or amount <= 0.0:
 		return
 	_aggro = true
 	if target == null:
 		target = get_tree().get_first_node_in_group("player") as CharacterBody3D
-	if target and int(target.get("attack_gen")) == _last_blocked_player_serial:
-		return
-	if is_blocking and _weapon_contact and _player_in_block_window():
-		if target and target.has_method("on_weapon_clash"):
-			target.on_weapon_clash(_block_dir)
-		return
+	if source and source.is_in_group("player"):
+		var serial := int(source.get("attack_gen"))
+		if serial == _last_resolved_player_serial:
+			return
+		if source.is_in_block_window() and try_block_incoming(_attack_dir_from_attacker, serial) != "":
+			source.on_weapon_clash(_block_dir, weapon_area)
+			return
+		if amount > 0.0:
+			_last_resolved_player_serial = serial
+	if _clash_active:
+		_rebound.kill()
+		_finish_rebound()
+	_guard_recoil.cancel()
 	health = maxf(health - amount, 0.0)
+	HitBlood.burst(self, source, amount)
 	_update_health_bar()
 	if health <= 0.0:
 		_die()
 		return
-	if is_attacking:
-		is_attacking = false
-		if weapon_hitbox:
-			weapon_hitbox.disabled = true
-	_play("hit_weapon")
-	_hit_stun = _anim_len("hit_weapon") * 0.7
-	await get_tree().create_timer(_hit_stun).timeout
-	if not _dead:
-		_play_idle()
+	is_attacking = false
+	is_blocking = false
+	can_attack = false
+	if weapon_hitbox:
+		weapon_hitbox.set_deferred("disabled", true)
+	if weapon_area:
+		weapon_area.damage = 0.0
+	_hit_generation += 1
+	_hit_stun = BlockRules.HIT_STUN
+	CharacterMotion.capture(model_ap, $Model/ren/Skeleton3D, &"hit_empty")
+	_anim_tree.set("parameters/rebound/scale", _anim_len("hit_empty") / BlockRules.HIT_STUN)
+	_attack_sm.start(&"hit_empty")
+	_anim_tree.set("parameters/blend/blend_amount", 1.0)
 
 func _die() -> void:
 	if _dead:
@@ -760,6 +728,7 @@ func _die() -> void:
 		weapon_area.monitoring = false
 	_update_health_bar()
 	if _anim_tree:
+		_anim_tree.set("parameters/rebound/scale", 1.0)
 		_anim_tree.active = false
 	if model_ap:
 		model_ap.play("death")

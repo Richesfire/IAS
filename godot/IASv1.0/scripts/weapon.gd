@@ -94,7 +94,7 @@ func _on_body_entered(body: Node3D):
 	if damage <= 0.0 or body.is_in_group(my_group):
 		return
 	if body.has_method("take_damage"):
-		body.take_damage(damage, attack_dir)
+		_deliver_damage(body)
 
 func _on_area_entered(area: Area3D):
 	if damage <= 0.0:
@@ -103,4 +103,15 @@ func _on_area_entered(area: Area3D):
 	if parent and parent.is_in_group(my_group):
 		return
 	if parent and parent.has_method("take_damage"):
-		parent.take_damage(damage, attack_dir)
+		_deliver_damage(parent)
+
+func _deliver_damage(receiver: Node) -> void:
+	if (receiver.is_in_group("player") and my_group == "enemy") or (receiver.is_in_group("enemy") and my_group == "player"):
+		var source := get_parent()
+		while source and not source.is_in_group(my_group):
+			source = source.get_parent()
+		if source == null or not source.is_in_block_window():
+			return
+		receiver.take_damage(damage, attack_dir, source)
+	else:
+		receiver.take_damage(damage, attack_dir)

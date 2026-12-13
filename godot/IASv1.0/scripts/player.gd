@@ -1,5 +1,13 @@
 extends CharacterBody3D
 
+var _guard_recoil := preload("res://scripts/guard_recoil.gd").new()
+
+const CharacterMotion = preload("res://scripts/character_motion.gd")
+
+const HitBlood = preload("res://scripts/hit_blood.gd")
+
+const BlockRules = preload("res://scripts/block_rules.gd")
+
 # ============================================================
 # 玩家控制器 —— 上半身(战斗) / 下半身(移动) 分层状态机
 #   move_sm:  走路/待机的全身基底（下半身用它持续走路）
@@ -64,11 +72,26 @@ const CAM_PITCH_MAX: float = 0.8     # 镜头俯仰上限（抬头）—— 攻�
 # ---------- 运行时状态 ----------
 var health: float
 var _health_bar: ProgressBar = null
-var _weapon_contact: bool = false
 var _weapon_damage: float = 25.0
 var _hit_stun: float = 0.0
-var _last_blocked_enemy_serial: int = -1
-var _weapon_socket: Node3D = null
+var _held_attack_during_stun := false
+var _interrupted_raise := ""
+var _held_guard_during_stun := false
+
+func is_hit_stunned() -> bool:
+	return _hit_stun > 0.0
+
+var _resolved_swings := {}  # Attacker ID -> last swing that hit or was blocked.
+@export_group("Block feedback")
+@export_range(0.0, 2.0) var block_camera_gain := 0.8
+@export_range(0.0, 2.0) var block_body_gain := 1.0
+@export_range(-60.0, 0.0) var block_volume_db := -9.0
+@export_group("")
+var _kick := Vector2.ZERO
+var _recoil := Vector2.ZERO
+var _ring: AudioStreamWAV
+var _sound: AudioStreamPlayer
+
 var _cam_shake_time: float = 0.0
 var _cam_shake_amp: float = 0.0
 var can_attack: bool = true
@@ -76,7 +99,7 @@ var attack_gen: int = 0   # 挥砍代次：格挡打断挥砍时 +1，令旧挥�
 var is_charging: bool = false
 var is_blocking: bool = false
 var is_attacking: bool = false
-var _clash_freeze_t: float = 0.0
+var _rebound: Tween
 var _blocked_attack_gen: int = -1
 var current_attack: String = ""
 var block_dir: String = ""
@@ -192,27 +215,37 @@ var spring_bones: SpringBoneSimulator3D = null
 
 # ============================================================
 func _ready():
+	_prepare_clang()
 	health = max_health
 	_build_health_bar()
 	if weapon_area:
 		_weapon_damage = weapon_area.damage
 		weapon_area.area_entered.connect(_on_block_area_entered)
-		weapon_area.area_exited.connect(_on_block_area_exited)
 		weapon_area.swept_weapon.connect(_on_weapon_swept)
-	_weapon_socket = get_node_or_null("CharacterRig/character/ren/Skeleton3D/WeaponSocket") as Node3D
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 
 	if animation_tree:
+		CharacterMotion.install(animation_tree.get_node(animation_tree.anim_player))
 		move_sm = animation_tree.get("parameters/move_state/playback")
 		attack_sm = animation_tree.get("parameters/attack_state/playback")
 		# 用 tree_root 可靠获取 body_blend(Blend2) 节点（parameters/body_blend 方式可能返回 null）
 		var tree = animation_tree.tree_root
 		if tree is AnimationNodeBlendTree:
 			blend_node = tree.get_node("body_blend")
+			if not tree.has_node("rebound"):
+				tree.disconnect_node("body_blend", 1)
+				tree.add_node("rebound", AnimationNodeTimeScale.new(), Vector2(100, 48))
+				tree.connect_node("rebound", 0, "attack_state")
+				tree.connect_node("body_blend", 1, "rebound")
 			# 运行时给 move 状态机加上马/下马状态，并生成倒放的 mount_rev（不改 .tscn）
 			_ensure_mount_states(tree.get_node("move_state"))
 			if tree.has_node("attack_state"):
 				_attack_sm_node = tree.get_node("attack_state") as AnimationNodeStateMachine
+				var empty_hit := AnimationNodeAnimation.new()
+				empty_hit.animation = &"hit_empty"
+				_attack_sm_node.replace_node(&"hit_empty", empty_hit)
+				_add_combo_transition(&"hit_empty", &"idle_weapon", 0.10)
+				_add_combo_transition(&"idle_weapon", &"hit_empty", 0.10)
 				if combo_transition:
 					combo_transition.advance_mode = 0
 				for from_dir in ["left", "right", "up", "thrust"]:
@@ -231,6 +264,7 @@ func _ready():
 				_disable_block_auto_transitions()
 				_setup_ride_attack_anims(tree.get_node("attack_state"))
 		print("[player] body_blend 节点 = ", blend_node)
+	_guard_recoil.setup(self, skeleton, &"block_dir")
 	_setup_spring_bones()
 
 	cam_target = cam_default_marker.position
@@ -264,8 +298,9 @@ func _process(delta: float):
 	# 平滑切换上半身加权：战斗中（蓄力/攻击/格挡）上半身切到攻击动作，否则回走路（腾空不算战斗 → 上身继续用跳跃动画）
 	var combat_active: bool = is_charging or is_attacking or is_blocking or is_recovering or _hit_stun > 0.0 or health <= 0
 	var blend_spd: float = ride_combat_blend if riding else 8.0   # 骑乘时上下身混合更慢
-	combat_upper_blend = move_toward(combat_upper_blend, 1.0 if combat_active else 0.0, blend_spd * delta)
-	animation_tree.set("parameters/body_blend/blend_amount", combat_upper_blend)
+	if _rebound == null:
+		combat_upper_blend = move_toward(combat_upper_blend, 1.0 if combat_active else 0.0, blend_spd * delta)
+		animation_tree.set("parameters/body_blend/blend_amount", combat_upper_blend)
 	# 战斗中：移动时只让攻击覆盖上半身(下半身走移动动画)；站着不动时关闭遮罩，全身播攻击。
 	# 「移动中起的攻击」全程保持遮罩（下半身一直用移动动画），避免攻击结束前停下导致脚跳。
 	if not combat_active:
@@ -354,6 +389,15 @@ func _input(event: InputEvent):
 		# 注意这是持续累积的平滑值（不限定时间窗），按下左键时读它来定方向
 		mouse_move_delta = mouse_move_delta.lerp(event.relative, 0.8)
 		last_mouse_relative = event.relative   # 原始单帧值：格挡方向用它，避免用到攻击方向的残留
+
+	if event is InputEventMouseButton and (is_hit_stunned() or health <= 0.0):
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			_held_attack_during_stun = event.pressed
+			if not event.pressed:
+				_interrupted_raise = ""
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			_held_guard_during_stun = event.pressed
+		return
 
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
@@ -640,7 +684,7 @@ func _setup_combo_raises() -> void:
 			_add_combo_transition(combo_state, StringName("attack_" + to_dir + "_raise"), 0.15)
 			for block_dir in ["up", "down", "left", "right"]:
 				_add_combo_transition(combo_state, StringName("block_" + block_dir), 0.15)
-			_add_combo_transition(combo_state, &"hit_weapon", 0.15)
+			_add_combo_transition(combo_state, &"hit_empty", 0.15)
 			_add_combo_transition(combo_state, &"death", 0.15)
 			_add_combo_transition(combo_state, &"idle_weapon", 0.15)
 			var mid_anim_name: String = "s_attack_combo_raise_%s_to_%s_mid" % [from_dir, to_dir]
@@ -654,7 +698,7 @@ func _setup_combo_raises() -> void:
 				_add_combo_transition(mid_state, StringName("attack_" + to_dir + "_raise"), 0.15)
 				for block_dir in ["up", "down", "left", "right"]:
 					_add_combo_transition(mid_state, StringName("block_" + block_dir), 0.15)
-				_add_combo_transition(mid_state, &"hit_weapon", 0.15)
+				_add_combo_transition(mid_state, &"hit_empty", 0.15)
 				_add_combo_transition(mid_state, &"death", 0.15)
 				_add_combo_transition(mid_state, &"idle_weapon", 0.15)
 			idx += 1
@@ -848,8 +892,22 @@ func _set_ride_anim_side(side: int) -> void:
 
 # ============================================================
 func _physics_process(delta: float):
+	if is_attacking and not is_blocking:
+		BlockRules.sync_strike(weapon_hitbox, weapon_area, _strike_live(), _weapon_damage)
 	if _hit_stun > 0.0:
-		_hit_stun = maxf(_hit_stun - delta, 0.0)
+		_hit_stun = BlockRules.tick_stun(_hit_stun, delta)
+		if not is_hit_stunned() and health > 0.0:
+			animation_tree.set("parameters/rebound/scale", 1.0)
+			can_attack = true
+			if not is_dismounting:
+				if _held_guard_during_stun:
+					_set_blocking(true)
+				elif _held_attack_during_stun:
+					lmb_held = true
+					_begin_charge(_interrupted_raise, false, true)
+			_interrupted_raise = ""
+			_held_guard_during_stun = false
+			_held_attack_during_stun = false
 	if riding:
 		_update_riding(delta)
 		_update_camera_follow()
@@ -885,7 +943,7 @@ func _update_movement(delta: float):
 
 	jump_cool = maxf(jump_cool - delta, 0.0)
 	if is_on_floor():
-		if Input.is_action_just_pressed("jump") and jump_cool <= 0.0:
+		if not is_hit_stunned() and Input.is_action_just_pressed("jump") and jump_cool <= 0.0:
 			velocity.y = jump_velocity
 			jump_cool = jump_interval
 			jump_vel = Vector3(velocity.x, 0.0, velocity.z)   # 记住起跳那一刻的水平速度（惯性）
@@ -896,6 +954,9 @@ func _update_movement(delta: float):
 		# 空中：水平方向只按起跳那一刻，忽略腾空时的输入（有惯性、方向不随空中按键变）
 		velocity.x = jump_vel.x
 		velocity.z = jump_vel.z
+	if is_hit_stunned():
+		velocity.x *= BlockRules.STUN_SPEED
+		velocity.z *= BlockRules.STUN_SPEED
 
 	# 攻击中下身默认按正常移动朝向；只有「移动方向与攻击方向相同」且挥刀到第14帧后，才转到另一侧
 	var turn_to_opposite: bool = _lateral_attack_phase == 2
@@ -1039,10 +1100,13 @@ func _update_camera(delta: float):
 	camera_3d.fov = lerpf(camera_3d.fov, target_fov, 10.0 * delta)
 	if _cam_shake_time > 0.0:
 		_cam_shake_time = maxf(_cam_shake_time - delta, 0.0)
-		var amp: float = _cam_shake_amp * (_cam_shake_time / 0.12)
-		camera_3d.h_offset = randf_range(-amp, amp)
-		camera_3d.v_offset = randf_range(-amp, amp)
+		var t := 1.0 - _cam_shake_time / 0.18
+		var pulse := sin(t * 9.0) * exp(-4.8 * t) * (1.0 - t)
+		_recoil = _kick * pulse * _cam_shake_amp
+		camera_3d.h_offset = _recoil.x * block_camera_gain
+		camera_3d.v_offset = _recoil.y * block_camera_gain
 	else:
+		_recoil = Vector2.ZERO
 		camera_3d.h_offset = 0.0
 		camera_3d.v_offset = 0.0
 
@@ -1157,6 +1221,9 @@ func _apply_aim_bend(aim: float, delta: float):
 		else:
 			_ride_aim_yaw = target   # 同侧有效范围内：即时跟随，无延迟
 		dy = _ride_aim_yaw
+	if is_blocking:
+		dy -= _recoil.x * 3.5 * block_body_gain
+		aim += _recoil.y * 3.0 * block_body_gain
 	var yaw_q: Quaternion = Quaternion(Vector3.UP, dy)
 	if not riding:
 		# 与非战斗移动时相同的分配（Spine 0.5 / Chest 1.0）：
@@ -1286,6 +1353,8 @@ func _start_combo_mid_from_recover() -> bool:
 	return true
 
 func _begin_charge(forced_name: String = "", combo: bool = false, hard_start: bool = false):
+	if is_hit_stunned() or health <= 0.0:
+		return
 	if is_attacking:
 		return
 	var from_attack: String = current_attack
@@ -1338,6 +1407,7 @@ func _release_attack():
 	if not is_charging or _release_pending or is_blocking or health <= 0.0:
 		return
 	_release_pending = true
+	var charge_stamp := _charge_start_msec
 	var raise_clip: String = _charge_clip
 	if raise_clip == "":
 		raise_clip = (
@@ -1350,6 +1420,8 @@ func _release_attack():
 	var wait: float = maxf(raise_len - elapsed, 0.0)
 	if wait > 0.0:
 		await get_tree().create_timer(wait).timeout
+	if charge_stamp != _charge_start_msec:
+		return
 	if not is_charging or is_blocking or health <= 0.0:
 		_release_pending = false
 		return
@@ -1372,6 +1444,8 @@ func _judge_mouse_dir(motion: Vector2) -> AttackDir:
 		return AttackDir.THRUST if motion.y > 0 else AttackDir.UP
 
 func _do_attack_by_name(attack_name: String):
+	if is_hit_stunned() or health <= 0.0:
+		return
 	if not can_attack:
 		return
 	can_attack = false
@@ -1387,16 +1461,12 @@ func _do_attack_by_name(attack_name: String):
 	if attack_sm:
 		attack_sm.travel(StringName(swing_name))
 	var swing_len: float = _get_anim_length(swing_name, 0.42)
-	if weapon_area:
-		weapon_area.damage = _weapon_damage
-	if weapon_hitbox:
-		weapon_hitbox.disabled = false
-	# 有效判定覆盖整个挥剑过程
+	BlockRules.sync_strike(weapon_hitbox, weapon_area, false, _weapon_damage)
 	await get_tree().create_timer(swing_len).timeout
+	if my_gen != attack_gen or my_gen == _blocked_attack_gen or is_blocking:
+		return
 	if weapon_hitbox:
 		weapon_hitbox.disabled = true
-	if my_gen != attack_gen or is_blocking:
-		return
 	is_attacking = false
 	# 注意：这里不要清 last_anim_state —— 否则下一帧会对 move 层重新 travel，把移动动画从 0 帧重启（闪一下）
 	# 缓冲连击：挥砍期间按住左键 → 挥砍结束直接过渡到下一次举刀（跳过收刀）；其间松手则作废
@@ -1431,7 +1501,8 @@ func _do_attack_by_name(attack_name: String):
 		attack_buffered = false
 		attack_sm.travel(&"idle_weapon")
 	await get_tree().create_timer(attack_cooldown).timeout
-	can_attack = true
+	if attack_gen == my_gen and not is_hit_stunned():
+		can_attack = true
 
 func _get_anim_length(clip: String, fallback: float) -> float:
 	if animation_tree.anim_player != NodePath(""):
@@ -1467,13 +1538,10 @@ func _on_block_area_entered(area: Area3D) -> void:
 	if enemy.has_method("is_in_block_window") and not bool(enemy.is_in_block_window()):
 		return
 	var serial: int = int(enemy.get("_attack_serial"))
-	if serial == _last_blocked_enemy_serial:
+	if try_block_incoming(String(enemy.get("_attack_dir")), serial, enemy) == "":
 		return
-	_last_blocked_enemy_serial = serial
-	_weapon_contact = true
-	_apply_block_feedback(Vector3.ZERO, Vector3.ZERO, 1.0)
-	if enemy.has_method("on_weapon_clash"):
-		enemy.on_weapon_clash(block_dir)
+	_apply_block_feedback(area, Vector3.ZERO, 6.0)
+	enemy.on_weapon_clash(block_dir)
 
 func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _hit_normal: Vector3) -> void:
 	if not is_attacking and not is_blocking:
@@ -1485,27 +1553,78 @@ func _on_weapon_swept(area: Area3D, _hit_point: Vector3, _impact_speed: float, _
 		if enemy.has_method("try_block_incoming"):
 			var dir: String = String(enemy.try_block_incoming(current_attack, attack_gen))
 			if dir != "":
-				on_weapon_clash(dir)
+				on_weapon_clash(dir, area, _hit_normal, _impact_speed)
 	elif is_blocking and enemy.has_method("is_in_block_window") and bool(enemy.is_in_block_window()):
 		var incoming: String = String(enemy.get("_attack_dir"))
 		var serial: int = int(enemy.get("_attack_serial"))
-		var dir: String = try_block_incoming(incoming, serial)
+		var dir: String = try_block_incoming(incoming, serial, enemy)
 		if dir != "":
-			_apply_block_feedback(_hit_point, _hit_normal, _impact_speed)
+			_apply_block_feedback(area, _hit_normal, _impact_speed)
 			if enemy.has_method("on_weapon_clash"):
 				enemy.on_weapon_clash(dir)
 
-func _apply_block_feedback(hit_point: Vector3, hit_normal: Vector3, impact_speed: float) -> void:
-	_cam_shake_time = 0.12
-	_cam_shake_amp = clampf(impact_speed * 0.0025, 0.015, 0.07)
-	_spawn_block_spark(hit_point, hit_normal)
+# Cache a short inharmonic metal sound. No disk loads during combat.
+func _prepare_clang() -> void:
+	var pcm := PackedByteArray()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 421
+	for i in range(14400):
+		var t := float(i) / 32000.0
+		var noise := rng.randf_range(-1.0, 1.0)
+		var strike := (noise * 0.42 + sin(TAU * 264.0 * t) * 0.3) * exp(-90.0 * t)
+		var ring := (sin(TAU * 932.0 * t) * 0.23 + sin(TAU * 1587.0 * t) * 0.18) * exp(-14.0 * t)
+		ring += (sin(TAU * 3171.0 * t) + sin(TAU * 4590.0 * t)) * 0.13 * exp(-26.0 * t)
+		var sample := int(clampf(strike + ring, -1.0, 1.0) * 32000.0)
+		pcm.append(sample & 255)
+		pcm.append((sample >> 8) & 255)
+	_ring = AudioStreamWAV.new()
+	_ring.format = AudioStreamWAV.FORMAT_16_BITS
+	_ring.mix_rate = 32000
+	_ring.data = pcm
+	_sound = AudioStreamPlayer.new()
+	_sound.stream = _ring
+	_sound.max_polyphony = 3
+	add_child(_sound)
 
-func _spawn_block_spark(hit_point: Vector3, hit_normal: Vector3) -> void:
-	if get_tree().current_scene == null:
+func _apply_block_feedback(other: Area3D, hit_normal: Vector3, impact_speed: float, defending := true) -> void:
+	var strength := clampf(impact_speed / 16.0, 0.35, 1.0)
+	var side := block_dir if defending else current_attack
+	match side:
+		"left": _kick = Vector2(1.0, -0.22)
+		"right": _kick = Vector2(-1.0, -0.22)
+		"up": _kick = Vector2(0.0, -1.0)
+		_: _kick = Vector2(0.0, 0.8)
+	if not defending:
+		_kick *= -0.65
+	_cam_shake_time = 0.18
+	_cam_shake_amp = lerpf(0.032, 0.072, strength)
+	_sound.pitch_scale = (1.02 if defending else 0.88) + strength * 0.08
+	_sound.volume_db = block_volume_db - 5.0 * (1.0 - strength)
+	if block_volume_db > -60.0:
+		_sound.play()
+	_spawn_block_spark(other, hit_normal, defending)
+
+# Use the visible mesh endpoints, including each blade's scale and rotation.
+func _blade_segment(area: Area3D) -> PackedVector3Array:
+	var blade := area.get_node_or_null("Blade") as MeshInstance3D
+	if blade == null or blade.mesh == null:
+		return PackedVector3Array()
+	var bounds := blade.get_aabb()
+	var half := Vector3.BACK * bounds.size.z * 0.5
+	return PackedVector3Array([blade.to_global(bounds.get_center() - half), blade.to_global(bounds.get_center() + half)])
+
+func _spawn_block_spark(other: Area3D, hit_normal: Vector3, defending: bool) -> void:
+	if get_tree().current_scene == null or not is_instance_valid(other):
 		return
-	var point: Vector3 = hit_point
-	if point.length_squared() < 0.0001:
-		point = _weapon_socket.global_position if _weapon_socket else global_position + Vector3(0, 1.2, 0)
+	var own := _blade_segment(weapon_area)
+	var theirs := _blade_segment(other)
+	if own.is_empty() or theirs.is_empty():
+		return
+	var pair := Geometry3D.get_closest_points_between_segments(own[0], own[1], theirs[0], theirs[1])
+	var point := (pair[0] + pair[1]) * 0.5
+	# Direction-only blocks may occur with a visible gap. Anchor to the guard.
+	if pair[0].distance_to(pair[1]) > 0.12:
+		point = pair[0] if defending else pair[1]
 	var normal: Vector3 = hit_normal
 	if normal.length_squared() < 0.0001:
 		normal = global_transform.basis.z
@@ -1541,21 +1660,24 @@ func _spawn_block_spark(hit_point: Vector3, hit_normal: Vector3) -> void:
 	if is_instance_valid(particles):
 		particles.queue_free()
 
-func try_block_incoming(attack_dir: String, serial: int) -> String:
-	if not is_blocking:
+func try_block_incoming(attack_dir: String, serial: int, source: Node) -> String:
+	if is_hit_stunned() or not is_blocking:
 		return ""
-	if serial == _last_blocked_enemy_serial:
+	if serial == _resolved_swings.get(source.get_instance_id(), -1):
 		return ""
-	if not _block_direction_matches(attack_dir):
+	if not BlockRules.matches(attack_dir, block_dir):
 		return ""
-	_last_blocked_enemy_serial = serial
+	_resolved_swings[source.get_instance_id()] = serial
+	_guard_recoil.impact(block_dir, weapon_area)
 	return block_dir
 
-func _on_block_area_exited(area: Area3D) -> void:
-	if _find_group_ancestor(area, &"enemy") != null:
-		_weapon_contact = false
-
 func _set_blocking(active: bool):
+	if is_hit_stunned() or health <= 0.0:
+		return
+	if not active:
+		_guard_recoil.cancel()
+	if active:
+		_cancel_rebound()
 	_attack_after_recover = false
 	is_blocking = active
 	_release_pending = false
@@ -1570,7 +1692,6 @@ func _set_blocking(active: bool):
 		recover_gen += 1   # 令挂起的收招协程提前退出（无条件 +1，不会像 bool 那样残留）
 		attack_gen += 1    # 令挂起的挥砍协程彻底退出（否则挥砍协程醒来时格挡可能已松开，会顶掉格挡/后续攻击）
 		can_attack = true  # 清除挥砍锁定，否则打断后「格挡完再攻击」会被 _do_attack_by_name 的 can_attack 挡掉
-		_weapon_contact = false
 		if weapon_hitbox:
 			weapon_hitbox.disabled = false
 		if weapon_area:
@@ -1587,7 +1708,6 @@ func _set_blocking(active: bool):
 			for area in weapon_area.get_overlapping_areas():
 				_on_block_area_entered(area)
 	else:
-		_weapon_contact = false
 		if animation_tree and not animation_tree.active:
 			animation_tree.active = true
 		if weapon_hitbox:
@@ -1634,57 +1754,41 @@ func _set_blocking(active: bool):
 		block_dir = ""
 		last_anim_state = ""
 
-func on_block_success(_attack_dir: String, impact_speed: float, hit_normal: Vector3) -> void:
+func on_block_success(_attack_dir: String, impact_speed: float, hit_normal: Vector3, other: Area3D) -> void:
 	if not is_blocking:
 		return
-	_apply_block_feedback(Vector3.ZERO, hit_normal, impact_speed)
+	_apply_block_feedback(other, hit_normal, impact_speed)
+
+func _strike_live() -> bool:
+	return is_attacking and not is_blocking and _blocked_attack_gen != attack_gen and BlockRules.striking(attack_sm, current_attack)
 
 func is_in_block_window() -> bool:
-	if not is_attacking or weapon_hitbox == null or weapon_hitbox.disabled:
-		return false
-	if attack_sm == null:
-		return false
-	return String(attack_sm.get_current_node()).ends_with("_swing")
+	return weapon_hitbox != null and not weapon_hitbox.disabled and _strike_live()
 
-func on_weapon_clash(_block_dir: String = ""):
-	# 挥击前14帧被格挡：当前碰撞帧回退一帧，再回正继续
-	if _clash_freeze_t > 0.0 or not is_attacking:
+func on_weapon_clash(_block_dir: String = "", other: Area3D = null, normal := Vector3.ZERO, speed := 6.0):
+	if _rebound != null or _blocked_attack_gen == attack_gen or not is_in_block_window():
 		return
-	if _blocked_attack_gen == attack_gen:
-		return
-	if not is_in_block_window():
-		return
-	if attack_sm == null or animation_tree == null:
-		return
-	var state_name: String = String(attack_sm.get_current_node())
-	var ap: AnimationPlayer = animation_tree.get_node_or_null(animation_tree.anim_player) as AnimationPlayer
-	if ap == null:
-		return
-	var anim_name: String = "s_" + state_name
-	if _attack_anim_nodes.has(state_name):
-		var node: AnimationNodeAnimation = _attack_anim_nodes[state_name]
-		if node and node.animation != &"":
-			anim_name = String(node.animation)
-	var anim: Animation = ap.get_animation(anim_name)
-	if anim == null:
-		return
-	var step: float = anim.step if anim.step > 0.0 else 1.0 / 30.0
+	_apply_block_feedback(other, normal, speed, false)
+	weapon_area.damage = 0.0
+	weapon_hitbox.set_deferred("disabled", true)
 	_blocked_attack_gen = attack_gen
-	attack_gen += 1
-	_clash_freeze_t = step * 2.0
-	var old_callback: int = animation_tree.process_callback
-	animation_tree.process_callback = 2
-	animation_tree.advance(-step)
-	await get_tree().create_timer(maxf(step, 0.03)).timeout
-	weapon_hitbox.disabled = true
-	_clash_freeze_t = clash_stall_time
-	await get_tree().create_timer(clash_stall_time).timeout
-	animation_tree.process_callback = old_callback
-	_clash_freeze_t = 0.0
+	attack_buffered = false
+	_rebound = BlockRules.rebound(self, animation_tree, attack_sm, ^"parameters/body_blend/blend_amount", clash_stall_time, _finish_rebound)
+
+func _finish_rebound() -> void:
+	animation_tree.set("parameters/rebound/scale", 1.0)
+	combat_upper_blend = animation_tree.get("parameters/body_blend/blend_amount")
+	_rebound = null
 	is_attacking = false
 	is_recovering = false
-	attack_sm.travel(&"idle_weapon")
+	attack_buffered = false
 	can_attack = true
+	attack_sm.start(&"idle_weapon")
+
+func _cancel_rebound() -> void:
+	if _rebound != null:
+		_rebound.kill()
+		_finish_rebound()
 
 func _build_health_bar() -> void:
 	var hud := CanvasLayer.new()
@@ -1710,44 +1814,33 @@ func _update_health_bar() -> void:
 	_health_bar.max_value = max_health
 	_health_bar.value = clampf(health, 0.0, max_health)
 
-func _block_direction_matches(attack_dir: String) -> bool:
-	if block_dir == "" or attack_dir == "":
-		return false
-	match attack_dir:
-		"left":
-			return block_dir == "right"
-		"right":
-			return block_dir == "left"
-		"up":
-			return block_dir == "up"
-		"thrust", "down":
-			return block_dir == "down"
-	return false
-
-func take_damage(amount: float, _attack_dir: String = ""):
+func take_damage(amount: float, _attack_dir: String = "", enemy: Node = null):
+	if health <= 0.0 or amount <= 0.0:
+		return
+	if enemy and enemy.is_in_group("enemy"):
+		var serial := int(enemy.get("_attack_serial"))
+		if _resolved_swings.get(enemy.get_instance_id(), -1) == serial:
+			return
+		if enemy.is_in_block_window() and try_block_incoming(_attack_dir, serial, enemy) != "":
+			enemy.on_weapon_clash(block_dir)
+			_apply_block_feedback(enemy.weapon_area, Vector3.ZERO, 6.0)
+			return
+		if amount > 0.0:
+			_resolved_swings[enemy.get_instance_id()] = serial
+	# Only an unreleased raise survives. Further hits extend the same input window.
+	if not is_hit_stunned():
+		_held_attack_during_stun = is_charging and lmb_held and not _release_pending and not is_attacking
+		_interrupted_raise = current_attack if _held_attack_during_stun else ""
 	_attack_after_recover = false
-	var enemy := get_tree().get_first_node_in_group("enemy")
-	if enemy and int(enemy.get("_attack_serial")) == _last_blocked_enemy_serial:
-		return
-	var block_window_ok: bool = true
-	if enemy and enemy.has_method("is_in_block_window"):
-		block_window_ok = bool(enemy.is_in_block_window())
-	if block_window_ok and is_blocking and (_weapon_contact or _block_direction_matches(_attack_dir)):
-		# 武器接触，或格挡方向与来袭方向一致：格挡成功
-		if enemy:
-			var serial: int = int(enemy.get("_attack_serial"))
-			if serial == _last_blocked_enemy_serial:
-				return
-			_last_blocked_enemy_serial = serial
-		if not _weapon_contact:
-			if enemy and enemy.has_method("on_weapon_clash"):
-				enemy.on_weapon_clash(block_dir)
-			_apply_block_feedback(Vector3.ZERO, Vector3.ZERO, 1.0)
-		return
 	if animation_tree and not animation_tree.active:
 		animation_tree.active = true
 	_release_pending = false
+	_cancel_rebound()
+	var was_alive := health > 0.0
+	_guard_recoil.cancel()
 	health -= amount
+	if was_alive and amount > 0.0:
+		HitBlood.burst(self, enemy, amount)
 	_update_health_bar()
 	# 受击时强制中断举剑/挥剑/格挡，播放受击动画（不再卡在攻击状态）
 	attack_gen += 1
@@ -1759,13 +1852,18 @@ func take_damage(amount: float, _attack_dir: String = ""):
 	is_blocking = false
 	attack_buffered = false
 	attack_started_moving = false
-	can_attack = true
 	_lateral_attack_phase = 0
 	if weapon_hitbox:
 		weapon_hitbox.set_deferred("disabled", true)
-	_hit_stun = _get_anim_length("hit_weapon", 0.4)
+	recover_gen += 1
+	lmb_held = false
+	block_dir = ""
+	can_attack = false
+	_hit_stun = BlockRules.HIT_STUN
 	if attack_sm:
-		attack_sm.start(&"hit_weapon")
+		CharacterMotion.capture(animation_tree.get_node(animation_tree.anim_player), skeleton, &"hit_empty")
+		animation_tree.set("parameters/rebound/scale", _get_anim_length("hit_empty", BlockRules.HIT_STUN) / BlockRules.HIT_STUN)
+		attack_sm.start(&"hit_empty")
 	if health <= 0:
 		_die()
 
@@ -1777,6 +1875,7 @@ func _die():
 	if animation_tree and not animation_tree.active:
 		animation_tree.active = true
 	if attack_sm:
+		animation_tree.set("parameters/rebound/scale", 1.0)
 		attack_sm.start(&"death")
 	set_physics_process(false)
 

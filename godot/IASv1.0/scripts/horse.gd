@@ -182,7 +182,7 @@ func _update_speed(fwd: float, delta: float) -> void:
 func _update_gravity(delta: float) -> void:
 	if not is_on_floor():
 		velocity.y -= gravity * delta
-	elif has_rider and Input.is_action_just_pressed("jump"):
+	elif has_rider and rider != null and not rider.is_hit_stunned() and Input.is_action_just_pressed("jump"):
 		velocity.y = jump_velocity
 
 func _update_turn(turn: float, delta: float) -> void:
